@@ -4,7 +4,7 @@ import { fetchBatchQuotes, fetchStockData } from '../services/marketApi';
 import { FxRates, fxSymbolFor } from '../lib/portfolio';
 
 const CACHE_KEY = 'apex_quote_cache_v1';
-const CACHE_MAX_ENTRIES = 400;
+const CACHE_MAX_ENTRIES = 700;
 const REFRESH_MS = 30_000;
 const FX_MAX_AGE_MS = 10 * 60 * 1000;
 const FX_SYMBOL_RE = /^([A-Z]{3})USD=X$/;
@@ -140,6 +140,29 @@ export function useMarketQuotes(getTracked: () => TrackedAssets) {
     [fetchSymbols]
   );
 
+  /**
+   * Precio recién pedido para operar, con su tipo de cambio. null si no se ha podido obtener:
+   * nunca devuelve una cotización guardada.
+   */
+  const fetchFresh = useCallback(async (symbol: string): Promise<{ quote: StockQuote; rates: FxRates } | null> => {
+    const known = quotesRef.current[symbol];
+    const knownFx = known ? fxSymbolFor(known.currency) : null;
+    const result = await fetchBatchQuotes(knownFx ? [symbol, knownFx] : [symbol], true);
+    let quote: StockQuote | undefined = result[symbol];
+    if (!quote) quote = (await fetchStockData(symbol, '1D', undefined, true).catch(() => null))?.quote;
+    if (!quote) return null;
+    result[symbol] = quote;
+    const fx = fxSymbolFor(quote.currency);
+    if (fx && !result[fx]) Object.assign(result, await fetchBatchQuotes([fx], true));
+    setQuotes((prev) => ({ ...prev, ...result }));
+    const rates: FxRates = {};
+    Object.values(result).forEach((q) => {
+      const m = FX_SYMBOL_RE.exec(q.symbol);
+      if (m) rates[m[1]] = q.price;
+    });
+    return { quote, rates };
+  }, []);
+
   /** Añade una cotización obtenida por otra vía (p. ej. la vista de detalle). */
   const mergeQuote = useCallback(
     (quote: StockQuote) => {
@@ -187,5 +210,5 @@ export function useMarketQuotes(getTracked: () => TrackedAssets) {
     };
   }, [refresh]);
 
-  return { quotes, fxRates, isSyncing, lastUpdated, refresh, ensureQuotes, mergeQuote, mergeQuotes };
+  return { quotes, fxRates, isSyncing, lastUpdated, refresh, ensureQuotes, fetchFresh, mergeQuote, mergeQuotes };
 }

@@ -2,8 +2,9 @@ import React, { useState, useEffect } from 'react';
 import { X, TrendingUp, TrendingDown, ShieldAlert, CheckCircle2 } from 'lucide-react';
 import { StockQuote, PositionType } from '../../types/market';
 import { useTrading } from '../../context/TradingContext';
-import { formatCurrency, formatPercent, getMarketStatus, isAlwaysOpen } from '../../services/marketApi';
+import { executionMode, formatCurrency, formatPercent } from '../../services/marketApi';
 import { getFxRate } from '../../lib/portfolio';
+import { SegmentedControl } from './SegmentedControl';
 
 interface TradeModalProps {
   quote: StockQuote;
@@ -18,19 +19,29 @@ export const TradeModal: React.FC<TradeModalProps> = ({
   onClose,
   defaultType = 'LONG',
 }) => {
-  const { cashAvailable, openPosition, liveQuotes, fxRates, ensureQuotes } = useTrading();
+  const { cashAvailable, openPosition, liveQuotes, fxRates, ensureQuotes, autoOrdersEnabled } = useTrading();
   const [positionType, setPositionType] = useState<PositionType>(defaultType);
   const [amount, setAmount] = useState<string>('1000');
+  const [atPrice, setAtPrice] = useState(false);
+  const [limitText, setLimitText] = useState('');
+  const [isBusy, setIsBusy] = useState(false);
   const [feedback, setFeedback] = useState<{ success: boolean; message: string } | null>(null);
 
   useEffect(() => {
     setPositionType(defaultType);
     setFeedback(null);
+    setAtPrice(false);
+    setLimitText('');
   }, [defaultType, isOpen]);
 
-  // Al abrir, asegurar un precio reciente (máx. 15 s)
+  // Mientras está abierta, mantener el precio al día
   useEffect(() => {
-    if (isOpen) ensureQuotes([initialQuote.symbol], 15_000);
+    if (!isOpen) return;
+    ensureQuotes([initialQuote.symbol], 10_000);
+    const interval = setInterval(() => {
+      if (document.visibilityState === 'visible') ensureQuotes([initialQuote.symbol], 10_000);
+    }, 12_000);
+    return () => clearInterval(interval);
   }, [isOpen, initialQuote.symbol, ensureQuotes]);
 
   // Usar la cotización más reciente disponible
@@ -38,31 +49,53 @@ export const TradeModal: React.FC<TradeModalProps> = ({
   const quote = live && live.fetchedAt > (initialQuote.fetchedAt || 0) ? live : initialQuote;
   const fx = getFxRate(quote.currency, fxRates);
   const isForeign = quote.currency !== 'USD';
-  const isClosed = !isAlwaysOpen(quote) && getMarketStatus(quote) === 'CLOSED';
+  const mode = executionMode(quote);
+  // El tipo de cambio sólo hace falta para operar ya; las órdenes usan el del momento en que se ejecutan
+  const isScheduled = mode !== 'NOW' || atPrice;
 
   if (!isOpen) return null;
 
   const numAmount = parseFloat(amount) || 0;
   const price = quote.price;
-  const estimatedShares = numAmount > 0 && fx ? numAmount / (price * fx) : 0;
-  const isAffordable = numAmount > 0 && numAmount <= cashAvailable + 0.005 && (!!fx || isClosed);
+  const limitPrice = parseFloat(limitText.replace(',', '.')) || 0;
+  const estimatedShares = numAmount > 0 && fx ? numAmount / ((atPrice && limitPrice > 0 ? limitPrice : price) * fx) : 0;
+  const isAffordable =
+    numAmount > 0 && numAmount <= cashAvailable + 0.005 && (!!fx || isScheduled) && (!atPrice || (limitPrice > 0 && limitPrice !== price));
 
   const handlePercentageSelect = (pct: number) => {
     const calculated = (cashAvailable * pct) / 100;
     setAmount((Math.floor(calculated * 100) / 100).toString());
   };
 
-  const handleExecuteTrade = (e: React.MouseEvent) => {
+  const handleExecuteTrade = async (e: React.MouseEvent) => {
     e.stopPropagation();
-    if (!isAffordable) return;
-    const res = openPosition(quote, numAmount, positionType);
-    setFeedback(res);
-    if (res.success) {
-      setTimeout(() => {
-        onClose();
-      }, 1200);
+    if (!isAffordable || isBusy) return;
+    setIsBusy(true);
+    setFeedback(null);
+    try {
+      const res = await openPosition(quote, numAmount, positionType, atPrice ? limitPrice : undefined);
+      setFeedback(res);
+      if (res.success) setTimeout(onClose, 1500);
+    } finally {
+      setIsBusy(false);
     }
   };
+
+  const verb = positionType === 'LONG' ? 'compra' : 'venta en corto';
+  const buttonLabel = isBusy
+    ? 'Comprobando el precio…'
+    : numAmount > cashAvailable + 0.005
+    ? 'Saldo insuficiente'
+    : atPrice && !(limitPrice > 0)
+    ? 'Indica el precio'
+    : !fx && !isScheduled
+    ? 'Cargando tipo de cambio…'
+    : isScheduled
+    ? `Programar ${verb} · ${formatCurrency(numAmount)}`
+    : positionType === 'LONG'
+    ? `Comprar por ${formatCurrency(numAmount)}`
+    : `Vender en corto por ${formatCurrency(numAmount)}`;
+  const canExecute = isAffordable && !isBusy && !feedback?.success;
 
   return (
     <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center animate-fadeIn">
@@ -194,6 +227,38 @@ export const TradeModal: React.FC<TradeModalProps> = ({
           </div>
         </div>
 
+        {/* Cuándo se ejecuta (órdenes automáticas, se activan en Ajustes) */}
+        {autoOrdersEnabled && (
+          <div className="mt-4 space-y-2">
+            <SegmentedControl<'NOW' | 'PRICE'>
+              options={[
+                { label: mode === 'NOW' ? 'Ahora' : 'Cuando abra', value: 'NOW' },
+                { label: 'A un precio', value: 'PRICE' },
+              ]}
+              value={atPrice ? 'PRICE' : 'NOW'}
+              onChange={(v) => {
+                setAtPrice(v === 'PRICE');
+                setFeedback(null);
+              }}
+              size="sm"
+            />
+            {atPrice && (
+              <div className="rounded-2xl bg-zinc-100 dark:bg-zinc-800/80 border border-black/5 dark:border-white/10 px-3.5 py-2.5 flex items-center justify-between gap-2">
+                <span className="text-xs text-zinc-500 dark:text-zinc-400 shrink-0">Precio ({quote.currency})</span>
+                <input
+                  type="text"
+                  inputMode="decimal"
+                  value={limitText}
+                  onChange={(e) => setLimitText(e.target.value.replace(/[^\d.,]/g, ''))}
+                  placeholder={String(price)}
+                  aria-label="Precio al que ejecutar la orden"
+                  className="w-full bg-transparent text-right font-mono font-bold text-lg text-zinc-900 dark:text-zinc-50 focus:outline-none"
+                />
+              </div>
+            )}
+          </div>
+        )}
+
         {/* Position Summary Card */}
         <div className="mt-4 p-3.5 bg-zinc-50 dark:bg-zinc-800/50 rounded-2xl border border-black/5 dark:border-white/5 space-y-2 text-xs">
           <div className="flex items-center justify-between">
@@ -204,7 +269,7 @@ export const TradeModal: React.FC<TradeModalProps> = ({
           </div>
 
           <div className="flex items-center justify-between">
-            <span className="text-zinc-500 dark:text-zinc-400">{isClosed ? 'Último cierre (orientativo):' : 'Precio de ejecución:'}</span>
+            <span className="text-zinc-500 dark:text-zinc-400">{isScheduled ? 'Precio actual (orientativo):' : 'Precio de ejecución:'}</span>
             <span className="font-mono font-semibold text-zinc-900 dark:text-zinc-100">
               {formatCurrency(price, quote.currency)}
             </span>
@@ -227,9 +292,26 @@ export const TradeModal: React.FC<TradeModalProps> = ({
           </div>
         </div>
 
-        {isClosed && (
+        {isScheduled && (
           <div className="mt-3 p-2.5 rounded-xl bg-zinc-100 dark:bg-zinc-800/80 text-[11px] text-zinc-500 dark:text-zinc-400">
-            El mercado de este valor está cerrado. Tu orden se ejecutará al <strong>precio de apertura</strong> del próximo día de mercado; el dinero queda reservado hasta entonces y puedes cancelarla desde Portafolio.
+            {atPrice ? (
+              limitPrice > 0 && limitPrice !== price ? (
+                <>
+                  La {verb} se hará sola cuando el precio <strong>{limitPrice < price ? 'baje' : 'suba'} a {formatCurrency(limitPrice, quote.currency)}</strong>, aunque tengas la app cerrada.
+                </>
+              ) : (
+                <>Pon un precio más bajo o más alto que el actual: la {verb} se hará sola al llegar a él.</>
+              )
+            ) : mode === 'OPEN' ? (
+              <>
+                El mercado está cerrado. Tu orden se ejecutará al <strong>precio de apertura</strong> de la próxima sesión.
+              </>
+            ) : (
+              <>
+                Todavía no hay un precio negociado al que operar. Tu orden se ejecutará al <strong>primer precio real</strong> en cuanto se negocie.
+              </>
+            )}{' '}
+            El dinero queda reservado hasta entonces. La verás en Mercados, en el botón del reloj.
           </div>
         )}
 
@@ -252,24 +334,16 @@ export const TradeModal: React.FC<TradeModalProps> = ({
           <button
             type="button"
             onClick={handleExecuteTrade}
-            disabled={!isAffordable || numAmount <= 0}
+            disabled={!canExecute}
             className={`w-full py-4 rounded-2xl font-bold text-sm tracking-wide shadow-lg ios-active transition-all ${
-              !isAffordable || numAmount <= 0
+              !canExecute
                 ? 'bg-zinc-300 dark:bg-zinc-700 text-zinc-500 cursor-not-allowed'
                 : positionType === 'LONG'
                 ? 'bg-ios-green text-white hover:bg-emerald-600 active:scale-[0.98]'
                 : 'bg-ios-orange text-white hover:bg-amber-600 active:scale-[0.98]'
             }`}
           >
-            {numAmount > cashAvailable + 0.005
-              ? 'Saldo insuficiente'
-              : !fx && !isClosed
-              ? 'Cargando tipo de cambio…'
-              : isClosed
-              ? `Programar ${positionType === 'LONG' ? 'compra' : 'venta en corto'} · ${formatCurrency(numAmount)}`
-              : positionType === 'LONG'
-              ? `Comprar por ${formatCurrency(numAmount)}`
-              : `Vender en corto por ${formatCurrency(numAmount)}`}
+            {buttonLabel}
           </button>
         </div>
       </div>

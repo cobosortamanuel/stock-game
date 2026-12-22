@@ -11,6 +11,10 @@ interface StockChartProps {
   height?: number;
   showTimeSelector?: boolean;
   positions?: Position[];
+  /** La gráfica es dinero de la partida (USD con céntimos), no un precio */
+  money?: boolean;
+  /** Separar los puntos según su fecha real, no a distancias iguales */
+  timeScale?: boolean;
   /** Divisa de los precios de la gráfica */
   currency?: string;
   /** Rangos seleccionables */
@@ -28,10 +32,13 @@ export const StockChart: React.FC<StockChartProps> = ({
   height = 230,
   showTimeSelector = true,
   positions = [],
-  currency = 'USD',
+  currency: priceCurrency = 'USD',
+  money = false,
+  timeScale = false,
   ranges = ['1H', '1D', '1W', '1M', '1Y', '5Y', 'ALL'],
   periodLabel,
 }) => {
+  const currency = money ? undefined : priceCurrency;
   const [hoverIndex, setHoverIndex] = useState<number | null>(null);
   const containerRef = useRef<HTMLDivElement>(null);
 
@@ -84,13 +91,16 @@ export const StockChart: React.FC<StockChartProps> = ({
   // Generate SVG path coordinates
   const svgCoordinates = useMemo(() => {
     if (points.length === 0) return [];
+    const first = points[0].timestamp;
+    const span = points[points.length - 1].timestamp - first;
     return points.map((p, i) => {
-      const x = paddingX + (i / (points.length - 1 || 1)) * usableWidth;
+      const ratio = timeScale && span > 0 ? (p.timestamp - first) / span : i / (points.length - 1 || 1);
+      const x = paddingX + ratio * usableWidth;
       const normalizedY = (p.price - minPrice) / priceRange;
       const y = svgHeight - paddingY - normalizedY * usableHeight;
       return { x, y, point: p, index: i };
     });
-  }, [points, minPrice, priceRange, svgHeight, usableHeight]);
+  }, [points, minPrice, priceRange, svgHeight, usableHeight, usableWidth, timeScale]);
 
   // Map Position Entry Guidelines
   const entryGuidelines = useMemo(() => {
@@ -137,7 +147,12 @@ export const StockChart: React.FC<StockChartProps> = ({
     const rect = containerRef.current.getBoundingClientRect();
     const touchX = e.clientX - rect.left;
     const ratio = Math.max(0, Math.min(1, touchX / rect.width));
-    const targetIdx = Math.round(ratio * (points.length - 1));
+    // El punto dibujado más cercano al dedo
+    const x = ratio * svgWidth;
+    let targetIdx = 0;
+    svgCoordinates.forEach((c, i) => {
+      if (Math.abs(c.x - x) < Math.abs(svgCoordinates[targetIdx].x - x)) targetIdx = i;
+    });
     setHoverIndex(targetIdx);
   };
 

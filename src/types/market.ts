@@ -25,7 +25,7 @@ export interface StockQuote {
   low: number;
   prevClose: number;
   volume: string;
-  /** Volumen numérico (para ordenar) */
+  /** Volumen numérico. 0 = sin negociación en la sesión; undefined = la fuente no lo indica */
   volumeRaw?: number;
   marketCap: string;
   week52High?: number;
@@ -60,6 +60,8 @@ export interface Position {
   currency?: string;
   /** USD por unidad de divisa nativa en la apertura */
   entryFx?: number;
+  /** Último dividendo o split ya aplicado a la posición (ms) */
+  eventsThrough?: number;
 }
 
 /** Posición con valores calculados a partir de la cotización actual. */
@@ -78,8 +80,10 @@ export interface TradeRecord {
   symbol: string;
   name: string;
   type: PositionType;
-  action: 'OPEN_LONG' | 'CLOSE_LONG' | 'OPEN_SHORT' | 'CLOSE_SHORT';
+  action: 'OPEN_LONG' | 'CLOSE_LONG' | 'OPEN_SHORT' | 'CLOSE_SHORT' | 'DIVIDEND' | 'SPLIT';
+  /** Acciones de la operación (en SPLIT, las que quedan después) */
   shares: number;
+  /** Precio de entrada (en DIVIDEND, el importe por acción) */
   entryPrice: number;
   exitPrice?: number;
   investedAmount: number;
@@ -87,7 +91,17 @@ export interface TradeRecord {
   realizedPnLPercent?: number;
   timestamp: number;
   currency?: string;
+  /** Posición a la que afecta (las operaciones antiguas no lo guardaban) */
+  positionId?: string;
+  /** USD por unidad de divisa nativa usados en esta operación */
+  fx?: number;
+  /** SPLIT: acciones nuevas por cada antigua */
+  ratio?: number;
+  /** Por qué se ejecutó, si no fue una operación manual inmediata */
+  reason?: TradeReason;
 }
+
+export type TradeReason = 'OPEN' | 'FIRST_TRADE' | 'LIMIT' | 'STOP_LOSS' | 'TAKE_PROFIT' | 'LIQUIDATION';
 
 /** Punto del historial de patrimonio: t = ms, v = patrimonio en USD */
 export interface EquityPoint {
@@ -95,7 +109,7 @@ export interface EquityPoint {
   v: number;
 }
 
-/** Orden hecha con el mercado cerrado: se ejecuta a la apertura de la siguiente sesión. */
+/** Orden pendiente: se ejecuta sola, con precios reales, cuando se cumple su condición. */
 export interface PendingOrder {
   id: string;
   kind: 'OPEN' | 'CLOSE';
@@ -104,6 +118,15 @@ export interface PendingOrder {
   type: PositionType;
   currency: string;
   createdAt: number;
+  /**
+   * Cuándo se ejecuta: OPEN (o vacío) = a la apertura de la próxima sesión;
+   * FIRST_TRADE = al primer precio negociado; TRIGGER = al llegar a un precio.
+   */
+  execution?: 'OPEN' | 'FIRST_TRADE' | 'TRIGGER';
+  /** TRIGGER: precio (divisa nativa) y desde qué lado se alcanza */
+  trigger?: { price: number; dir: 'BELOW' | 'ABOVE'; label: 'LIMIT' | 'STOP_LOSS' | 'TAKE_PROFIT' };
+  /** TRIGGER: último split ya aplicado al precio (ms) */
+  adjustedThrough?: number;
   /** OPEN: USD reservados para la compra / venta en corto */
   amount?: number;
   /** CLOSE: posición a cerrar y fracción (0-1] */
@@ -136,6 +159,8 @@ export interface GameSummary {
 }
 
 export interface GameSaveData extends GameSummary {
+  /** Inicio de la partida actual: la creación o el último reinicio (ms) */
+  startedAt: number;
   positions: Position[];
   tradeHistory: TradeRecord[];
   watchlist: string[];

@@ -1,7 +1,7 @@
 declare const __APP_BUILD_ID__: string;
 
 export const CURRENT_BUILD_ID = typeof __APP_BUILD_ID__ !== 'undefined' ? __APP_BUILD_ID__ : 'dev';
-export const APP_VERSION = '2.0.0';
+export const APP_VERSION = '2.1.0';
 const RELOAD_GUARD_KEY = 'stock_game_last_reloaded_build_v1';
 
 /**
@@ -32,6 +32,7 @@ export async function forceHardReload(): Promise<void> {
 /**
  * Checks if a newer version of the web app is deployed on the server.
  * If a new build is detected, caches are cleared and the page is refreshed automatically.
+ * A manual check throws if the server cannot be reached.
  */
 export async function checkAppVersion(isManual: boolean = false): Promise<boolean> {
   // If in dev environment without build ID, skip check
@@ -58,10 +59,7 @@ export async function checkAppVersion(isManual: boolean = false): Promise<boolea
     });
 
     if (!response.ok) {
-      if (isManual) {
-        await forceHardReload();
-        return true;
-      }
+      if (isManual) throw new Error(`HTTP ${response.status}`);
       return false;
     }
 
@@ -81,11 +79,9 @@ export async function checkAppVersion(isManual: boolean = false): Promise<boolea
       return true;
     }
   } catch (err) {
+    // Sin conexión no se recarga: se borraría la copia que permite abrir la app
     console.debug('[VersionChecker] Check skipped or network error:', err);
-    if (isManual) {
-      await forceHardReload();
-      return true;
-    }
+    if (isManual) throw err;
   }
 
   return false;

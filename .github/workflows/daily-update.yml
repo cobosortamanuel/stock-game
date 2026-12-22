@@ -1,14 +1,16 @@
-name: Actualización diaria
+name: Actualización de partidas
 
-# Cada día, tras el cierre de Wall Street:
-#  - ejecuta las órdenes pendientes al precio de apertura real,
+# Varias veces al día:
+#  - ejecuta órdenes pendientes y automáticas, dividendos y splits con precios reales,
 #  - recalcula el histórico diario de patrimonio de todas las partidas,
-#  - actualiza el ranking.
+#  - actualiza y verifica el ranking.
+# GitHub suele retrasar horas las tareas programadas: con una cada 3 horas siempre hay
+# una reciente, y repetirla no duplica nada.
 # Necesita el secreto SUPABASE_SECRET_KEY (Settings > Secrets and variables > Actions).
 
 on:
   schedule:
-    - cron: '30 22 * * *'
+    - cron: '23 */3 * * *'
   workflow_dispatch:
 
 permissions:

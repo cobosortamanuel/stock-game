@@ -40,6 +40,8 @@ const SECTOR_SHORT: Record<string, string> = {
   ALL: 'Todo',
   TECH: 'Tecnología',
   CONSUMER: 'Consumo',
+  HEALTH: 'Salud',
+  INDUSTRY: 'Industria y defensa',
   GAMING: 'Videojuegos',
   CRYPTO: 'Cripto',
   AUTO: 'Motor',

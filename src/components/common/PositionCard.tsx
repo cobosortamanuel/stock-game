@@ -8,8 +8,6 @@ import { ClosePositionControl } from './ClosePositionControl';
 interface PositionCardProps {
   position: PositionView;
   quote?: StockQuote;
-  hasPendingClose: boolean;
-  onClose: (positionId: string, percentage: number) => { success: boolean; message: string };
   onSelectSymbol: (symbol: string) => void;
 }
 
@@ -26,7 +24,7 @@ const Stat: React.FC<{ label: string; value: string; strong?: boolean }> = ({ la
   </div>
 );
 
-export const PositionCard: React.FC<PositionCardProps> = ({ position, quote, hasPendingClose, onClose, onSelectSymbol }) => {
+export const PositionCard: React.FC<PositionCardProps> = ({ position, quote, onSelectSymbol }) => {
   const isLong = position.type === 'LONG';
   const isProfitable = position.unrealizedPnL >= 0;
   const isDayUp = position.dayPnL >= 0;
@@ -100,9 +98,7 @@ export const PositionCard: React.FC<PositionCardProps> = ({ position, quote, has
       <div className="mt-3 pt-2.5 border-t border-black/5 dark:border-white/5">
         <ClosePositionControl
           position={position}
-          marketClosed={marketClosed}
-          hasPendingClose={hasPendingClose}
-          onClose={onClose}
+          quote={quote}
           leading={
             <button
               type="button"

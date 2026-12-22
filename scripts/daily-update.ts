@@ -1,7 +1,7 @@
-// Tarea diaria (GitHub Actions, .github/workflows/daily-update.yml):
-//  1. Ejecuta las órdenes pendientes cuya sesión ya abrió (precio de apertura real).
-//  2. Recalcula el histórico diario de patrimonio de TODAS las partidas con los cierres reales.
-//  3. Actualiza el patrimonio y la rentabilidad del ranking.
+// Actualización automática (GitHub Actions, .github/workflows/daily-update.yml), varias veces al día:
+//  1. Pone al día TODAS las partidas: órdenes pendientes, dividendos, splits y cortos arruinados.
+//  2. Recalcula su histórico diario de patrimonio con los cierres reales.
+//  3. Actualiza el patrimonio guardado y comprueba que los precios de las operaciones existieron.
 // Usa exactamente la misma lógica que la app (src/lib), así que ambas dan el mismo resultado.
 //
 // Variables: SUPABASE_URL (opcional), SUPABASE_SECRET_KEY (obligatoria, secreto de GitHub).
@@ -9,17 +9,24 @@
 
 import type { GameSaveData, StockQuote } from '../src/types/market';
 import { rowToGame } from '../src/services/supabaseService';
+import { advanceGame, auditTrades, intradayNeeds, reservedCash } from '../src/lib/engine';
 import {
-  applyPendingFills,
+  Bar,
   BarsBySymbol,
   DAY_MS,
-  historyStart,
-  parseDailyBars,
+  emptyMarketHistory,
+  intradayParamsSince,
+  MarketHistory,
+  parseDailyChart,
+  parseIntradayChart,
   reconstructDailyHistory,
   symbolsNeeded,
   yahooRangeSince,
 } from '../src/lib/history';
 import { FxRates, summarizePortfolio } from '../src/lib/portfolio';
+
+/** Las operaciones anteriores no se verifican: se hicieron con versiones que aún no lo controlaban */
+const AUDIT_SINCE = Date.UTC(2026, 11, 23);
 
 const SUPABASE_URL = process.env.SUPABASE_URL || 'https://vvxfewktdsltzsxfumio.supabase.co';
 const SECRET_KEY = process.env.SUPABASE_SECRET_KEY || '';
@@ -53,34 +60,50 @@ async function fetchJson(url: string, init?: RequestInit, retries = 3): Promise<
   }
 }
 
-/** Velas diarias vía la función "market" de Supabase (Yahoo bloquea a veces a GitHub). */
-async function fetchBars(symbols: string[], sinceBySymbol: Map<string, number>): Promise<BarsBySymbol> {
-  const bars: BarsBySymbol = {};
-  const queue = [...symbols];
-  const workers = Array.from({ length: 4 }, async () => {
-    while (queue.length > 0) {
-      const symbol = queue.shift()!;
-      const range = yahooRangeSince(sinceBySymbol.get(symbol) ?? Date.now() - 30 * DAY_MS);
-      const url = `${SUPABASE_URL}/functions/v1/market?symbol=${encodeURIComponent(symbol)}&range=${range}&interval=1d`;
-      try {
-        const data = await fetchJson(url, { headers: { apikey: PUBLISHABLE_KEY, Authorization: `Bearer ${PUBLISHABLE_KEY}` } });
-        const parsed = parseDailyBars(data);
-        if (parsed.length > 0) bars[symbol] = parsed;
-        else console.warn(`  sin datos: ${symbol}`);
-      } catch (err) {
-        console.warn(`  error con ${symbol}: ${(err as Error).message}`);
-      }
+const chartUrl = (symbol: string, range: string, interval: string) =>
+  `${SUPABASE_URL}/functions/v1/market?symbol=${encodeURIComponent(symbol)}&range=${range}&interval=${interval}`;
+const marketHeaders = { apikey: PUBLISHABLE_KEY, Authorization: `Bearer ${PUBLISHABLE_KEY}` };
+
+/** Ejecuta `fn` para cada elemento, de 4 en 4 */
+async function eachInPool<T>(items: T[], fn: (item: T) => Promise<void>) {
+  const queue = [...items];
+  await Promise.all(
+    Array.from({ length: 4 }, async () => {
+      while (queue.length > 0) await fn(queue.shift()!);
+    })
+  );
+}
+
+/** Datos vía la función "market" de Supabase (Yahoo bloquea a veces a GitHub). */
+async function fetchMarket(daily: Map<string, number>, intraday: Map<string, number>): Promise<MarketHistory> {
+  const m = emptyMarketHistory();
+  await eachInPool(Array.from(daily), async ([symbol, since]) => {
+    try {
+      const { bars, events } = parseDailyChart(await fetchJson(chartUrl(symbol, yahooRangeSince(since), '1d'), { headers: marketHeaders }));
+      if (bars.length === 0) return console.warn(`  sin datos: ${symbol}`);
+      m.daily[symbol] = bars;
+      m.events[symbol] = events;
+    } catch (err) {
+      console.warn(`  error con ${symbol}: ${(err as Error).message}`);
     }
   });
-  await Promise.all(workers);
-  return bars;
+  await eachInPool(Array.from(intraday), async ([symbol, since]) => {
+    try {
+      const { range, interval } = intradayParamsSince(since);
+      const data = await fetchJson(chartUrl(symbol, range, interval), { headers: marketHeaders });
+      if (data?.chart?.result?.[0]) m.intraday[symbol] = parseIntradayChart(data, m.daily[symbol], m.events[symbol]?.splits);
+    } catch (err) {
+      console.warn(`  error con ${symbol} (intradía): ${(err as Error).message}`);
+    }
+  });
+  return m;
 }
 
 /** Cotización mínima a partir de las velas: último cierre y cierre anterior. */
 function quotesFromBars(bars: BarsBySymbol): { quotes: Record<string, StockQuote>; rates: FxRates } {
   const quotes: Record<string, StockQuote> = {};
   const rates: FxRates = {};
-  for (const [symbol, list] of Object.entries(bars)) {
+  for (const [symbol, list] of Object.entries(bars) as [string, Bar[]][]) {
     const last = list[list.length - 1];
     const prev = list[list.length - 2] ?? last;
     const fx = /^([A-Z]{3})USD=X$/.exec(symbol);
@@ -128,58 +151,68 @@ async function main() {
 
   // Símbolos necesarios y desde cuándo
   const since = new Map<string, number>();
+  const intraday = new Map<string, number>();
   for (const { game } of games) {
-    const start = Math.min(historyStart(game), ...game.pendingOrders.map((o) => o.createdAt)) - 3 * DAY_MS;
+    const start = Math.min(game.startedAt, ...game.pendingOrders.map((o) => o.createdAt), ...game.positions.map((p) => p.openedAt)) - 3 * DAY_MS;
     for (const s of symbolsNeeded(game)) since.set(s, Math.min(since.get(s) ?? Infinity, start));
+    intradayNeeds(game.pendingOrders).forEach((t, s) => intraday.set(s, Math.min(intraday.get(s) ?? Infinity, t)));
   }
   console.log(`Símbolos: ${since.size}`);
-  const bars = await fetchBars(Array.from(since.keys()), since);
-  const { quotes, rates } = quotesFromBars(bars);
+  const market = await fetchMarket(since, intraday);
+  const { quotes, rates } = quotesFromBars(market.daily);
 
-  let filledTotal = 0;
+  let changesTotal = 0;
   let updated = 0;
   for (const entry of games) {
     let game = entry.game;
+    let version = Number(entry.raw.updated_at);
     try {
-      // 1. Órdenes pendientes
-      const fills = applyPendingFills(game, bars, now);
-      if (fills.filled > 0) {
+      // 1. Órdenes, dividendos, splits y cortos arruinados
+      const advanced = advanceGame(game, market, now);
+      if (advanced.changes > 0) {
+        const g = advanced.game;
+        const nextVersion = Math.max(Date.now(), version + 1);
         const ok = await patchGame(
           game.id,
           {
-            positions: fills.game.positions,
-            trade_history: fills.game.tradeHistory,
-            pending_orders: fills.game.pendingOrders,
-            cash_available: fills.game.cashAvailable,
-            positions_count: fills.game.positions.length,
-            updated_at: now,
+            positions: g.positions,
+            trade_history: g.tradeHistory,
+            pending_orders: g.pendingOrders,
+            cash_available: g.cashAvailable,
+            positions_count: g.positions.length,
+            updated_at: nextVersion,
           },
-          Number(entry.raw.updated_at)
+          version
         );
-        if (ok) {
-          game = fills.game;
-          filledTotal += fills.filled;
-          console.log(`  ${game.id}: ${fills.filled} orden(es) ejecutada(s)`);
-        } else {
-          console.log(`  ${game.id}: cambió mientras se procesaba; las órdenes se ejecutarán en la app o mañana`);
+        if (!ok) {
+          // La app guardó mientras tanto: lo aplicará ella misma o la próxima ejecución
+          console.log(`  ${game.id}: cambió mientras se procesaba; se deja para la próxima vez`);
+          updated++;
+          continue;
         }
+        game = g;
+        version = nextVersion;
+        changesTotal += advanced.changes;
+        console.log(`  ${game.id}: ${advanced.changes} cambio(s) aplicado(s)`);
       }
 
-      // 2. Histórico diario + 3. ranking
+      // 2. Histórico diario + 3. patrimonio y verificación
       const daily = reconstructDailyHistory({
-        start: historyStart(game),
+        start: game.startedAt,
         initialCash: game.initialCash,
         trades: game.tradeHistory,
-        bars,
+        market,
         now,
       });
-      const reserved = game.pendingOrders.reduce((acc, o) => acc + (o.kind === 'OPEN' ? o.amount || 0 : 0), 0);
-      const totals = summarizePortfolio(game.positions, game.cashAvailable, game.initialCash, quotes, rates, reserved);
+      const totals = summarizePortfolio(game.positions, game.cashAvailable, game.initialCash, quotes, rates, reservedCash(game));
       const allPriced = totals.views.every((v) => v.hasPrice);
+      const issues = auditTrades(game.tradeHistory, market, AUDIT_SINCE);
+      if (issues.length > 0) console.warn(`  ${game.id}: ${issues.length} operación(es) sin verificar`, JSON.stringify(issues.slice(0, 5)));
 
-      await patchGame(game.id, {
+      const patch = {
         daily_history: daily,
-        // Si falta algún precio, no tocar el patrimonio del ranking (sería inexacto)
+        ...('audit' in entry.raw ? { audit: { checkedAt: now, issues } } : {}),
+        // Si falta algún precio, no tocar el patrimonio guardado (sería inexacto)
         ...(allPriced
           ? {
               total_net_worth: round2(totals.totalNetWorth),
@@ -188,14 +221,16 @@ async function main() {
               cash_invested: round2(totals.cashInvested),
             }
           : {}),
-      });
+      };
+      // Sólo si nadie la ha cambiado (p. ej. reiniciado) desde que se leyó
+      if (!(await patchGame(game.id, patch, version))) console.log(`  ${game.id}: cambió mientras se procesaba; se deja para la próxima vez`);
       updated++;
     } catch (err) {
       console.error(`  ${game.id}: error ${(err as Error).message}`);
     }
   }
 
-  console.log(`Hecho: ${updated}/${games.length} partidas actualizadas, ${filledTotal} órdenes ejecutadas.`);
+  console.log(`Hecho: ${updated}/${games.length} partidas actualizadas, ${changesTotal} cambio(s) aplicado(s).`);
   if (updated < games.length) process.exit(1);
 }
 

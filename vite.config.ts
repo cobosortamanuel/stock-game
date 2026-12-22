@@ -1,39 +1,25 @@
-import { defineConfig, Plugin } from 'vite'
+import { defineConfig, type Plugin } from 'vite'
 import react from '@vitejs/plugin-react'
 import fs from 'fs'
-import path from 'path'
 
 const BUILD_ID = `${Date.now()}_${Math.random().toString(36).substring(2, 8)}`
 
-function versionPlugin(): Plugin {
+/**
+ * Al compilar, genera en dist/:
+ *  - version.json: la app lo consulta para saber si hay una versión nueva.
+ *  - precache.json: archivos que el service worker guarda para abrir la app sin conexión.
+ */
+function buildFilesPlugin(): Plugin {
   return {
-    name: 'version-generator-plugin',
-    buildStart() {
-      const publicDir = path.resolve(__dirname, 'public')
-      const versionFile = path.join(publicDir, 'version.json')
-      const versionData = {
-        buildId: BUILD_ID,
-        buildTime: Date.now()
-      }
-      try {
-        if (!fs.existsSync(publicDir)) {
-          fs.mkdirSync(publicDir, { recursive: true })
-        }
-        fs.writeFileSync(versionFile, JSON.stringify(versionData, null, 2))
-      } catch (e) {
-        console.warn('Could not write version.json to public:', e)
-      }
+    name: 'build-files',
+    apply: 'build',
+    generateBundle(_, bundle) {
+      const emit = (fileName: string, data: unknown) => this.emitFile({ type: 'asset', fileName, source: JSON.stringify(data) })
+      const publicFiles = fs.readdirSync('public').filter((f) => f !== 'sw.js')
+      const built = Object.keys(bundle).filter((f) => f.startsWith('assets/'))
+      emit('version.json', { buildId: BUILD_ID, buildTime: Date.now() })
+      emit('precache.json', ['index.html', ...publicFiles, ...built])
     },
-    generateBundle() {
-      this.emitFile({
-        type: 'asset',
-        fileName: 'version.json',
-        source: JSON.stringify({
-          buildId: BUILD_ID,
-          buildTime: Date.now()
-        }, null, 2)
-      })
-    }
   }
 }
 
@@ -63,7 +49,7 @@ function marketApiDev(): Plugin {
 // https://vite.dev/config/
 export default defineConfig({
   base: './', // Relative paths for GitHub Pages compatibility
-  plugins: [react(), marketApiDev(), versionPlugin()],
+  plugins: [react(), marketApiDev(), buildFilesPlugin()],
   define: {
     __APP_BUILD_ID__: JSON.stringify(BUILD_ID),
   },

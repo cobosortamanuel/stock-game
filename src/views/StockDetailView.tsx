@@ -1,7 +1,7 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import { ArrowLeft, Star, TrendingUp, TrendingDown, Loader2, Clock, ShieldAlert, RefreshCw } from 'lucide-react';
 import { StockQuote, ChartPoint, TimeRange, PositionType } from '../types/market';
-import { fetchStockData, formatCurrency, formatPercent, getMarketStatus, isAlwaysOpen } from '../services/marketApi';
+import { fetchStockData, formatCurrency, formatPercent, getMarketStatus } from '../services/marketApi';
 import { StockChart } from '../components/common/StockChart';
 import { TradeModal } from '../components/common/TradeModal';
 import { useTrading } from '../context/TradingContext';
@@ -17,9 +17,9 @@ export const StockDetailView: React.FC<StockDetailViewProps> = ({
   symbol,
   onBack,
 }) => {
-  const { watchlist, toggleWatchlist, positions, pendingOrders, closePosition, mergeQuote } = useTrading();
+  const { watchlist, toggleWatchlist, positions, liveQuotes, ensureQuotes, mergeQuote } = useTrading();
   const [timeRange, setTimeRange] = useState<TimeRange>('1D');
-  const [quote, setQuote] = useState<StockQuote | null>(null);
+  const [loadedQuote, setQuote] = useState<StockQuote | null>(null);
   const [chartData, setChartData] = useState<ChartPoint[]>([]);
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [hasError, setHasError] = useState<boolean>(false);
@@ -28,6 +28,10 @@ export const StockDetailView: React.FC<StockDetailViewProps> = ({
 
   const isFavorited = watchlist.includes(symbol);
   const userPositions = positions.filter((p) => p.symbol === symbol);
+
+  // El precio más reciente de los dos: el de la gráfica o el que se refresca solo
+  const live = liveQuotes[symbol];
+  const quote = loadedQuote && live && live.fetchedAt > loadedQuote.fetchedAt ? live : loadedQuote;
 
   const loadData = useCallback(async () => {
     setIsLoading(true);
@@ -54,6 +58,33 @@ export const StockDetailView: React.FC<StockDetailViewProps> = ({
   useEffect(() => {
     loadData();
   }, [loadData]);
+
+  // Precio en vivo cada 15 s y gráfica cada minuto, mientras se está mirando
+  useEffect(() => {
+    let cancelled = false;
+    const visible = () => document.visibilityState === 'visible';
+    const quoteTimer = setInterval(() => visible() && ensureQuotes([symbol], 12_000), 15_000);
+    const chartTimer = setInterval(async () => {
+      if (!visible() || !['1H', '1D'].includes(timeRange)) return;
+      const res = await fetchStockData(symbol, timeRange).catch(() => null);
+      if (!cancelled && res) setChartData(res.chart);
+    }, 61_000);
+    return () => {
+      cancelled = true;
+      clearInterval(quoteTimer);
+      clearInterval(chartTimer);
+    };
+  }, [symbol, timeRange, ensureQuotes]);
+
+  // El último punto de la gráfica es el precio en vivo
+  const chart = useMemo<ChartPoint[]>(() => {
+    const last = chartData[chartData.length - 1];
+    if (!quote || !last) return chartData;
+    const t = quote.marketTime ?? quote.fetchedAt;
+    if (getMarketStatus(quote) === 'CLOSED' || t <= last.timestamp) return chartData;
+    const time = new Date(t).toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit' });
+    return [...chartData, { timestamp: t, dateStr: time, price: quote.price }];
+  }, [chartData, quote]);
 
   const handleOpenTrade = (type: PositionType) => {
     if (!quote) return;
@@ -137,14 +168,22 @@ export const StockDetailView: React.FC<StockDetailViewProps> = ({
         </div>
       ) : (
         <div className="bg-gradient-to-b from-white to-zinc-50 dark:from-zinc-900 dark:to-zinc-950 rounded-3xl p-4 border border-black/5 dark:border-white/10 shadow-ios">
-          {isLoading && chartData.length === 0 ? (
+          {!isLoading && chartData.length === 0 && quote ? (
+            <div className="h-[200px] flex flex-col items-center justify-center text-center gap-1.5 px-6">
+              <Clock className="w-6 h-6 text-ios-orange" />
+              <span className="text-sm font-bold text-zinc-900 dark:text-zinc-50">Todavía no ha empezado a cotizar</span>
+              <span className="text-xs text-zinc-500 dark:text-zinc-400">
+                Puedes dejar la compra programada: se hará al primer precio que se negocie.
+              </span>
+            </div>
+          ) : isLoading && chartData.length === 0 ? (
             <div className="h-[280px] flex flex-col items-center justify-center text-zinc-400 gap-2">
               <Loader2 className="w-7 h-7 animate-spin text-ios-blue" />
               <span className="text-xs font-medium">Conectando con cotizaciones oficiales...</span>
             </div>
           ) : (
             <StockChart
-              data={chartData}
+              data={chart}
               timeRange={timeRange}
               onTimeRangeChange={(r) => setTimeRange(r)}
               isPositive={isPositive}
@@ -256,9 +295,7 @@ export const StockDetailView: React.FC<StockDetailViewProps> = ({
 
                 <ClosePositionControl
                   position={pos}
-                  marketClosed={!!quote && !isAlwaysOpen(quote) && getMarketStatus(quote) === 'CLOSED'}
-                  hasPendingClose={pendingOrders.some((o) => o.kind === 'CLOSE' && o.positionId === pos.id)}
-                  onClose={closePosition}
+                  quote={quote ?? undefined}
                 />
               </div>
             );

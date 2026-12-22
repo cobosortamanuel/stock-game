@@ -1,15 +1,22 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { EquityPoint, GameSaveData, GameSummary, PendingOrder, PositionType, PositionView, StockQuote, TradeRecord } from '../types/market';
-import { fetchDailyBars, formatCurrency, getMarketStatus, isAlwaysOpen } from '../services/marketApi';
+import { executionMode, fetchMarketHistory, formatCurrency, getMarketStatus } from '../services/marketApi';
+import { DAY_MS, mergeHistories, reconstructDailyHistory, symbolsNeeded } from '../lib/history';
 import {
-  applyPendingFills,
-  DAY_MS,
-  historyStart,
-  mergeHistories,
-  reconstructDailyHistory,
-  symbolsNeeded,
-} from '../lib/history';
+  addOrder,
+  advanceGame,
+  closePositionAt,
+  intradayNeeds,
+  needsIntraday,
+  openPositionAt,
+  removeOrder,
+  reservedCash,
+  resetGame,
+} from '../lib/engine';
+import { exchangeOf, sessionInfo } from '../lib/exchanges';
 import {
+  cachePending,
+  cacheSynced,
   createGame as apiCreateGame,
   deleteGame as apiDeleteGame,
   DEFAULT_INITIAL_CASH,
@@ -26,12 +33,13 @@ import {
   saveGame,
   setGamePin,
 } from '../services/gamesHubApi';
-import { subscribeToGame } from '../services/supabaseService';
+import { fetchGame, subscribeToGame } from '../services/supabaseService';
 import { useMarketQuotes } from '../hooks/useMarketQuotes';
 import {
   compactEquityHistory,
   EQUITY_SNAPSHOT_INTERVAL,
   FxRates,
+  fxSymbolFor,
   getFxRate,
   summarizePortfolio,
 } from '../lib/portfolio';
@@ -73,6 +81,9 @@ interface TradingContextType {
   renameActiveGame: (name: string) => void;
   setActiveGamePin: (pin: string | null) => Promise<GameOpResult>;
   syncStatus: SyncStatus;
+  /** Aviso sobre cambios deshechos o perdidos al sincronizar */
+  notice: string | null;
+  dismissNotice: () => void;
 
   // Cartera
   initialCash: number;
@@ -103,9 +114,15 @@ interface TradingContextType {
   mergeQuotes: (quotes: StockQuote[]) => void;
 
   // Operaciones
-  openPosition: (quote: StockQuote, amountUsd: number, type: PositionType) => ActionResult;
-  closePosition: (positionId: string, percentageToClose?: number) => ActionResult;
-  cancelOrder: (orderId: string) => void;
+  /** Compra o venta en corto con un precio recién pedido. Con `limitPrice`, orden automática a ese precio. */
+  openPosition: (quote: StockQuote, amountUsd: number, type: PositionType, limitPrice?: number) => Promise<ActionResult>;
+  closePosition: (positionId: string, percentageToClose?: number) => Promise<ActionResult>;
+  /** Cierre automático de una posición al llegar a un precio (sustituye al anterior del mismo tipo) */
+  setAutoClose: (positionId: string, label: 'STOP_LOSS' | 'TAKE_PROFIT', price: number) => Promise<ActionResult>;
+  cancelOrder: (orderId: string) => Promise<ActionResult>;
+  /** Órdenes automáticas visibles en la app (Ajustes) */
+  autoOrdersEnabled: boolean;
+  toggleAutoOrders: () => void;
   toggleWatchlist: (symbol: string) => void;
   resetAccount: () => void;
 }
@@ -115,17 +132,27 @@ const TradingContext = createContext<TradingContextType | undefined>(undefined);
 const STORAGE_KEYS = {
   ACTIVE_GAME_ID: 'apex_active_game_id_v8',
   THEME: 'apex_theme_v8',
+  AUTO_ORDERS: 'apex_auto_orders_v1',
 };
 
 const SAVE_DEBOUNCE_MS = 800;
-const HISTORY_CHECK_MS = 5 * 60 * 1000;
+/** Cada cuánto se pone al día la partida: con órdenes pendientes hay que vigilar más a menudo */
+const PROCESS_MS = 5 * 60 * 1000;
+const PROCESS_WITH_ORDERS_MS = 60 * 1000;
+/** Si el precio real difiere más que esto del que se veía en pantalla, se pide confirmar otra vez */
+const PRICE_MOVE_LIMIT = 0.01;
 
-/** USD reservados en órdenes de compra pendientes */
-const reservedOf = (g: GameSaveData | null) =>
-  g ? g.pendingOrders.reduce((acc, o) => acc + (o.kind === 'OPEN' ? o.amount || 0 : 0), 0) : 0;
+/** Cambio sobre la partida. Devuelve null si ya no se puede aplicar (p. ej. falta saldo). */
+type Mutator = (g: GameSaveData) => GameSaveData | null;
 
-/** El mercado del activo está cerrado (las criptomonedas nunca cierran) */
-const isMarketClosed = (q: StockQuote | undefined) => !!q && !isAlwaysOpen(q) && getMarketStatus(q) === 'CLOSED';
+const newId = (now: number) => `${now}_${Math.random().toString(36).slice(2, 8)}`;
+const DISCARDED_NOTICE =
+  'Tu partida cambió en otro dispositivo: se han descartado los cambios de éste que no se habían guardado.';
+const NO_PRICE: ActionResult = {
+  success: false,
+  message: 'No se ha podido obtener un precio actualizado. Comprueba tu conexión e inténtalo de nuevo.',
+};
+
 const round2 = (v: number) => Math.round(v * 100) / 100;
 
 function readInitialGame(): GameSaveData | null {
@@ -157,6 +184,16 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
   }, [isDarkMode]);
 
   const toggleDarkMode = useCallback(() => setIsDarkMode((prev) => !prev), []);
+
+  const [autoOrdersEnabled, setAutoOrdersEnabled] = useState<boolean>(() => localStorage.getItem(STORAGE_KEYS.AUTO_ORDERS) === '1');
+  const toggleAutoOrders = useCallback(
+    () =>
+      setAutoOrdersEnabled((prev) => {
+        localStorage.setItem(STORAGE_KEYS.AUTO_ORDERS, prev ? '0' : '1');
+        return !prev;
+      }),
+    []
+  );
 
   // ------------------------------------------------------------------
   // PWA
@@ -190,10 +227,13 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const [lobbyNotice, setLobbyNotice] = useState<LobbyNotice | null>(null);
   const [syncStatus, setSyncStatus] = useState<SyncStatus>('synced');
 
-  const lastSyncedAtRef = useRef<number>(game?.updatedAt ?? 0);
+  const [notice, setNotice] = useState<string | null>(null);
+  const dismissNotice = useCallback(() => setNotice(null), []);
+
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const savingRef = useRef(false);
-  const dirtyRef = useRef(false);
+  const savePromiseRef = useRef<Promise<void> | null>(null);
+  /** Cambios locales aún no guardados: si otro dispositivo guardó antes, se repiten sobre su versión */
+  const opsRef = useRef<Mutator[]>([]);
 
   const setGame = useCallback((next: GameSaveData | null) => {
     gameRef.current = next;
@@ -213,7 +253,7 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
   }, []);
 
   const market = useMarketQuotes(getTracked);
-  const { ensureQuotes, mergeQuote } = market;
+  const { ensureQuotes, fetchFresh, mergeQuote } = market;
   const quotesRef = useRef(market.quotes);
   const fxRef = useRef(market.fxRates);
   quotesRef.current = market.quotes;
@@ -231,7 +271,7 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const summary = useMemo(
     () =>
       game
-        ? summarizePortfolio(game.positions, game.cashAvailable, game.initialCash, market.quotes, market.fxRates, reservedOf(game))
+        ? summarizePortfolio(game.positions, game.cashAvailable, game.initialCash, market.quotes, market.fxRates, reservedCash(game))
         : summarizePortfolio([], 0, 0, {}, {}),
     [game, market.quotes, market.fxRates]
   );
@@ -255,57 +295,103 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     [setGame]
   );
 
-  const flushSave = useCallback(async (): Promise<void> => {
+  /** Sube la partida, resolviendo los choques con otros dispositivos. */
+  const runSave = useCallback(async (): Promise<void> => {
+    let conflicts = 0;
+    for (;;) {
+      const current = gameRef.current;
+      if (!current) return;
+      const sent = opsRef.current.length;
+      setSyncStatus('saving');
+
+      const totals = summarizePortfolio(
+        current.positions,
+        current.cashAvailable,
+        current.initialCash,
+        quotesRef.current,
+        fxRef.current,
+        reservedCash(current)
+      );
+      const res = await saveGame({
+        ...current,
+        cashInvested: round2(totals.cashInvested),
+        totalNetWorth: round2(totals.totalNetWorth),
+        totalPnL: round2(totals.totalNetWorth - current.initialCash),
+        totalPnLPercent: Number(totals.totalPnLPercent.toFixed(4)),
+        positionsCount: current.positions.length,
+      });
+      if (gameRef.current?.id !== current.id) return;
+
+      if (res.ok) {
+        opsRef.current.splice(0, sent);
+        const saved = {
+          ...gameRef.current,
+          updatedAt: res.updatedAt ?? gameRef.current.updatedAt,
+          startedAt: res.startedAt ?? gameRef.current.startedAt,
+        };
+        setGame(saved);
+        if (opsRef.current.length === 0) {
+          cacheSynced(saved);
+          setSyncStatus('synced');
+          return;
+        }
+        cachePending(saved);
+        continue; // hubo más cambios mientras se guardaba
+      }
+
+      if (res.needsPin) {
+        opsRef.current = [];
+        handleLostAccess(current.id, 'El PIN de esta partida ha cambiado. Vuelve a introducirlo para seguir jugando.');
+        return;
+      }
+
+      if (res.error === 'CONFLICT' || res.error === 'INVALID_TRADES') {
+        const remote = await fetchGame(current.id);
+        if (gameRef.current?.id !== current.id) return;
+        if (remote.status === 'ok' && ++conflicts <= 4) {
+          let next = remote.game;
+          const applied: Mutator[] = [];
+          const hadOps = opsRef.current.length > 0;
+          if (res.error === 'CONFLICT') {
+            for (const op of opsRef.current) {
+              const result = op(next);
+              if (result) {
+                if (result !== next) applied.push(op);
+                next = result;
+              } else {
+                setNotice('Tu partida cambió en otro dispositivo y una de tus operaciones ya no se podía hacer. Revisa tu cartera.');
+              }
+            }
+            if (!hadOps) setNotice(DISCARDED_NOTICE);
+          } else {
+            setNotice('El servidor no ha aceptado la última operación y se ha deshecho. Inténtalo de nuevo.');
+          }
+          opsRef.current = applied;
+          setGame(next);
+          if (applied.length === 0) {
+            cacheSynced(next);
+            setSyncStatus('synced');
+            return;
+          }
+          continue;
+        }
+      }
+      setSyncStatus(res.error === 'NETWORK' ? 'offline' : 'error');
+      return;
+    }
+  }, [handleLostAccess, setGame]);
+
+  const flushSave = useCallback((): Promise<void> => {
     if (saveTimerRef.current) {
       clearTimeout(saveTimerRef.current);
       saveTimerRef.current = null;
     }
-    const current = gameRef.current;
-    if (!current) return;
-    if (savingRef.current) {
-      dirtyRef.current = true;
-      return;
-    }
-
-    savingRef.current = true;
-    dirtyRef.current = false;
-    setSyncStatus('saving');
-
-    const totals = summarizePortfolio(
-      current.positions,
-      current.cashAvailable,
-      current.initialCash,
-      quotesRef.current,
-      fxRef.current,
-      reservedOf(current)
-    );
-    const payload: GameSaveData = {
-      ...current,
-      cashInvested: round2(totals.cashInvested),
-      totalNetWorth: round2(totals.totalNetWorth),
-      totalPnL: round2(totals.totalNetWorth - current.initialCash),
-      totalPnLPercent: Number(totals.totalPnLPercent.toFixed(4)),
-      positionsCount: current.positions.length,
-      updatedAt: Date.now(),
-    };
-
-    const res = await saveGame(payload);
-    savingRef.current = false;
-
-    if (gameRef.current?.id === current.id) {
-      if (res.ok) {
-        lastSyncedAtRef.current = res.updatedAt ?? Date.now();
-        setSyncStatus('synced');
-      } else if (res.needsPin) {
-        handleLostAccess(current.id, 'El PIN de esta partida ha cambiado. Vuelve a introducirlo para seguir jugando.');
-        return;
-      } else {
-        setSyncStatus(res.error === 'NETWORK' ? 'offline' : 'error');
-      }
-    }
-
-    if (dirtyRef.current) await flushSave();
-  }, [handleLostAccess]);
+    // Un guardado en curso recoge también lo que se cambie mientras tanto
+    savePromiseRef.current ??= runSave().finally(() => {
+      savePromiseRef.current = null;
+    });
+    return savePromiseRef.current;
+  }, [runSave]);
 
   const scheduleSave = useCallback(() => {
     if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
@@ -315,13 +401,19 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     }, SAVE_DEBOUNCE_MS);
   }, [flushSave]);
 
-  /** Aplica un cambio local a la partida y programa el guardado. */
+  /** Aplica un cambio local a la partida y programa el guardado. false si no se ha podido aplicar. */
   const updateGame = useCallback(
-    (mutator: (g: GameSaveData) => GameSaveData) => {
+    (mutator: Mutator): boolean => {
       const current = gameRef.current;
-      if (!current) return;
-      setGame(mutator(current));
+      if (!current) return false;
+      const next = mutator(current);
+      if (!next) return false;
+      if (next === current) return true;
+      opsRef.current.push(mutator);
+      setGame(next);
+      cachePending(next);
       scheduleSave();
+      return true;
     },
     [scheduleSave, setGame]
   );
@@ -342,15 +434,16 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     (next: GameSaveData) => {
       if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
       saveTimerRef.current = null;
+      opsRef.current = [];
       setGame(next);
-      lastSyncedAtRef.current = next.updatedAt;
       localStorage.setItem(STORAGE_KEYS.ACTIVE_GAME_ID, next.id);
       setSyncStatus('synced');
+      if (hasPendingSync(next.id)) scheduleSave();
       setLobbyNotice(null);
       setIsLobbyOpen(false);
       refreshMyGames();
     },
-    [refreshMyGames, setGame]
+    [refreshMyGames, scheduleSave, setGame]
   );
 
   const createGame = useCallback(
@@ -383,7 +476,7 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       const res = await loadGame(gameId);
       if (res.status === 'ok') {
         activateGame(res.game);
-        if (hasPendingSync(gameId)) scheduleSave();
+        if (res.discardedLocal) setNotice(DISCARDED_NOTICE);
         return { ok: true, game: res.game };
       }
       if (res.status === 'needs_pin') return { ok: false, error: 'Esta partida tiene PIN.', needsPin: true };
@@ -394,7 +487,7 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       }
       return { ok: false, error: 'Sin conexión. Inténtalo de nuevo.' };
     },
-    [activateGame, flushSave, refreshMyGames, scheduleSave]
+    [activateGame, flushSave, refreshMyGames]
   );
 
   const leaveGame = useCallback(
@@ -441,16 +534,19 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     async (pin: string | null): Promise<GameOpResult> => {
       const current = gameRef.current;
       if (!current) return { ok: false, error: 'No hay ninguna partida activa.' };
+      await flushSave();
       const res = await setGamePin(current.id, pin);
       if (res.ok && gameRef.current?.id === current.id) {
-        setGame({ ...gameRef.current, hasPin: !!pin });
-        if (res.updatedAt) lastSyncedAtRef.current = res.updatedAt;
+        const next = { ...gameRef.current, hasPin: !!pin, updatedAt: res.updatedAt ?? gameRef.current.updatedAt };
+        setGame(next);
+        if (opsRef.current.length > 0) cachePending(next);
+        else cacheSynced(next);
       } else if (!res.ok && res.needsPin) {
         handleLostAccess(current.id, res.error);
       }
       return res;
     },
-    [handleLostAccess, setGame]
+    [flushSave, handleLostAccess, setGame]
   );
 
   const openLobby = useCallback(() => {
@@ -472,21 +568,30 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const reloadActiveFromCloud = useCallback(async () => {
     const current = gameRef.current;
     if (!current) return;
-    // Si hay cambios locales sin guardar, no pisarlos
-    if (savingRef.current || saveTimerRef.current) return;
+    // Con cambios locales sin guardar, guardarlos: si la nube ha cambiado, ahí se combinan
+    const busy = () => !!savePromiseRef.current || !!saveTimerRef.current || opsRef.current.length > 0;
+    if (busy()) {
+      await flushSave();
+      return;
+    }
 
     const res = await loadGame(current.id);
-    if (gameRef.current?.id !== current.id || savingRef.current || saveTimerRef.current) return;
+    if (gameRef.current?.id !== current.id || busy()) return;
 
     if (res.status === 'ok') {
+      if (res.discardedLocal) setNotice(DISCARDED_NOTICE);
       if (res.fromCache) {
-        if (hasPendingSync(current.id)) scheduleSave();
+        if (hasPendingSync(current.id)) {
+          setGame(res.game);
+          scheduleSave();
+        } else {
+          setSyncStatus('offline');
+        }
         return;
       }
-      if (res.game.updatedAt > lastSyncedAtRef.current) {
-        setGame(res.game);
-        lastSyncedAtRef.current = res.game.updatedAt;
-      }
+      // La tarea automática cambia el histórico diario sin cambiar la versión
+      if (res.game.updatedAt !== current.updatedAt || res.game.dailyHistory.at(-1)?.t !== current.dailyHistory.at(-1)?.t) setGame(res.game);
+      setSyncStatus('synced');
     } else if (res.status === 'needs_pin') {
       handleLostAccess(current.id, 'Esta partida ahora está protegida con PIN. Introdúcelo para seguir jugando.');
     } else if (res.status === 'not_found') {
@@ -497,7 +602,7 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       setIsLobbyOpen(true);
       refreshMyGames();
     }
-  }, [handleLostAccess, refreshMyGames, scheduleSave, setGame]);
+  }, [flushSave, handleLostAccess, refreshMyGames, scheduleSave, setGame]);
 
   // Arranque
   useEffect(() => {
@@ -535,12 +640,14 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       reloadActiveFromCloud();
     };
     window.addEventListener('focus', onFocus);
+    window.addEventListener('online', reloadActiveFromCloud);
     document.addEventListener('visibilitychange', onFocus);
 
     return () => {
       if (timer) clearTimeout(timer);
       unsub();
       window.removeEventListener('focus', onFocus);
+      window.removeEventListener('online', reloadActiveFromCloud);
       document.removeEventListener('visibilitychange', onFocus);
     };
   }, [activeGameId, reloadActiveFromCloud]);
@@ -555,17 +662,102 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
   }, [flushSave]);
 
   // ------------------------------------------------------------------
-  // Historial de patrimonio: un punto cada 15 min con precios frescos
+  // Poner la partida al día: órdenes, dividendos, splits, cortos arruinados e histórico diario
   // ------------------------------------------------------------------
+  const [localDaily, setLocalDaily] = useState<{ gameId: string; startedAt: number; points: EquityPoint[] } | null>(null);
+  const historyCheckRef = useRef<{ gameId: string; at: number } | null>(null);
+  const processRef = useRef<{ gameId: string; promise: Promise<void> } | null>(null);
+  /** Última vez que la partida quedó al día con todos los datos */
+  const processedRef = useRef<{ gameId: string; at: number } | null>(null);
+
+  const runProcess = useCallback(
+    async (maxAgeMs: number) => {
+      const current = gameRef.current;
+      if (!current) return;
+
+      const daily = new Map<string, number>();
+      const need = (symbol: string, currency: string, since: number) => {
+        [symbol, fxSymbolFor(currency)].forEach((s) => s && daily.set(s, Math.min(daily.get(s) ?? Infinity, since - 3 * DAY_MS)));
+      };
+      current.positions.forEach((p) => need(p.symbol, p.currency || 'USD', Math.max(p.openedAt, p.eventsThrough ?? 0)));
+      current.pendingOrders.forEach((o) => need(o.symbol, o.currency, o.createdAt));
+      const intraday = intradayNeeds(current.pendingOrders);
+      const data = await fetchMarketHistory(daily, intraday, maxAgeMs);
+      if (gameRef.current?.id !== current.id) return;
+
+      const now = Date.now();
+      updateGame((g) => advanceGame(g, data, now).game);
+      const complete = Array.from(daily.keys()).every((s) => data.daily[s]) && Array.from(intraday.keys()).every((s) => data.intraday[s]);
+      processedRef.current = complete ? { gameId: current.id, at: now } : null;
+
+      // Histórico diario: si el servidor va con retraso, reconstruirlo aquí
+      const g = gameRef.current;
+      const lastServer = g.dailyHistory.at(-1)?.t ?? 0;
+      const check = historyCheckRef.current;
+      const recentlyChecked = check && check.gameId === g.id && now - check.at < 6 * 60 * 60 * 1000;
+      if (now - lastServer > 30 * 60 * 60 * 1000 && !recentlyChecked && g.tradeHistory.length > 0) {
+        historyCheckRef.current = { gameId: g.id, at: now };
+        const since = new Map(symbolsNeeded(g).map((s) => [s, g.startedAt - 3 * DAY_MS]));
+        const history = await fetchMarketHistory(since);
+        if (gameRef.current?.id !== g.id) return;
+        const points = reconstructDailyHistory({ start: g.startedAt, initialCash: g.initialCash, trades: g.tradeHistory, market: history, now });
+        setLocalDaily({ gameId: g.id, startedAt: g.startedAt, points });
+      }
+    },
+    [updateGame]
+  );
+
+  const processGame = useCallback(
+    (maxAgeMs: number = 50_000): Promise<void> => {
+      const gameId = gameRef.current?.id;
+      if (!gameId) return Promise.resolve();
+      if (processRef.current?.gameId !== gameId) {
+        const entry = {
+          gameId,
+          promise: runProcess(maxAgeMs).finally(() => {
+            if (processRef.current === entry) processRef.current = null;
+          }),
+        };
+        processRef.current = entry;
+      }
+      return processRef.current.promise;
+    },
+    [runProcess]
+  );
+
+  const hasOrders = !!game && game.pendingOrders.length > 0;
+  useEffect(() => {
+    if (!activeGameId) return;
+    processGame();
+    const interval = setInterval(
+      () => {
+        if (document.visibilityState !== 'visible') return;
+        processGame();
+        if (opsRef.current.length > 0) flushSave(); // reintentar lo que quedó sin subir
+      },
+      hasOrders ? PROCESS_WITH_ORDERS_MS : PROCESS_MS
+    );
+    return () => clearInterval(interval);
+  }, [activeGameId, hasOrders, processGame, flushSave]);
+
+  // Historial de patrimonio: un punto cada 15 min, con precios frescos y la partida al día
+  // (si faltara ejecutar una orden o un split, el punto saldría con un salto que no existió)
   useEffect(() => {
     const current = gameRef.current;
     if (!current || !market.lastUpdated) return;
     const now = Date.now();
+    const processed = processedRef.current;
+    if (processed?.gameId !== current.id || now - processed.at > PROCESS_MS + 60_000) return;
     const allPriced = summaryRef.current.views.every((p) => {
       const q = quotesRef.current[p.symbol];
       return p.hasPrice && q && now - q.fetchedAt < 5 * 60 * 1000;
     });
     if (!allPriced) return;
+    const executing = current.pendingOrders.some((o) => {
+      const q = quotesRef.current[o.symbol];
+      return !needsIntraday(o) && !!q && getMarketStatus(q) !== 'CLOSED';
+    });
+    if (executing) return;
     const last = current.equityHistory[current.equityHistory.length - 1];
     if (last && now - last.t < EQUITY_SNAPSHOT_INTERVAL) return;
     const value = round2(summaryRef.current.totalNetWorth);
@@ -573,257 +765,207 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
   }, [market.lastUpdated, updateGame]);
 
   // ------------------------------------------------------------------
-  // Operaciones
+  // Operaciones: siempre con un precio recién pedido
   // ------------------------------------------------------------------
   const openPosition = useCallback(
-    (quote: StockQuote, amountUsd: number, type: PositionType): ActionResult => {
-      const current = gameRef.current;
-      if (!current) return { success: false, message: 'Primero crea o únete a una partida.' };
-
-      const amount = Math.round(Number(amountUsd) * 100) / 100;
+    async (seen: StockQuote, amountUsd: number, type: PositionType, limitPrice?: number): Promise<ActionResult> => {
+      const gameId = gameRef.current?.id;
+      if (!gameId) return { success: false, message: 'Primero crea o únete a una partida.' };
+      const amount = round2(Number(amountUsd));
       if (!isFinite(amount) || amount <= 0) return { success: false, message: 'Introduce un importe válido.' };
-      if (amount > current.cashAvailable + 0.005) {
-        return { success: false, message: `Saldo insuficiente. Tienes ${formatCurrency(current.cashAvailable)} disponibles.` };
-      }
-      if (!quote || !(quote.price > 0)) return { success: false, message: 'No hay cotización disponible para este activo.' };
 
-      if (isMarketClosed(quote)) {
-        const now = Date.now();
-        updateGame((g) => ({
-          ...g,
-          cashAvailable: Math.max(0, round2(g.cashAvailable - amount)),
-          pendingOrders: [
-            ...g.pendingOrders,
-            {
-              id: `ord_${now}_${Math.random().toString(36).slice(2, 8)}`,
-              kind: 'OPEN',
-              symbol: quote.symbol,
-              name: quote.name,
-              type,
-              currency: quote.currency,
-              createdAt: now,
-              amount,
-            },
-          ],
-        }));
+      const fresh = await fetchFresh(seen.symbol);
+      if (gameRef.current?.id !== gameId) return { success: false, message: 'Has cambiado de partida.' };
+      if (!fresh) return NO_PRICE;
+      const { quote } = fresh;
+      const now = Date.now();
+      const noFunds = (): ActionResult => ({
+        success: false,
+        message: `Saldo insuficiente. Tienes ${formatCurrency(gameRef.current?.cashAvailable ?? 0)} disponibles.`,
+      });
+      const order: PendingOrder = {
+        id: `ord_${newId(now)}`,
+        kind: 'OPEN',
+        symbol: quote.symbol,
+        name: quote.name,
+        type,
+        currency: quote.currency,
+        createdAt: now,
+        amount,
+      };
+      const verb = type === 'LONG' ? 'Compra' : 'Venta en corto';
+
+      if (limitPrice !== undefined) {
+        if (!(limitPrice > 0) || limitPrice === quote.price) return { success: false, message: 'Pon un precio distinto del actual.' };
+        const trigger = { price: limitPrice, dir: limitPrice < quote.price ? ('BELOW' as const) : ('ABOVE' as const), label: 'LIMIT' as const };
+        if (!updateGame((g) => addOrder(g, { ...order, execution: 'TRIGGER', trigger }))) return noFunds();
         return {
           success: true,
-          message: `Orden programada: ${type === 'LONG' ? 'compra' : 'venta en corto'} de ${quote.symbol} por ${formatCurrency(amount)} al precio de apertura del próximo día de mercado.`,
+          message: `${verb} de ${quote.symbol} programada para cuando ${trigger.dir === 'BELOW' ? 'baje' : 'suba'} a ${formatCurrency(limitPrice, quote.currency)}.`,
         };
       }
 
-      const fx = getFxRate(quote.currency, fxRef.current);
-      if (!fx) {
-        mergeQuote(quote);
-        return { success: false, message: `Cargando el tipo de cambio ${quote.currency}/USD. Inténtalo en unos segundos.` };
+      const mode = executionMode(quote, now);
+      if (mode !== 'NOW') {
+        if (!updateGame((g) => addOrder(g, mode === 'FIRST_TRADE' ? { ...order, execution: 'FIRST_TRADE' } : order))) return noFunds();
+        return {
+          success: true,
+          message: `${verb} de ${quote.symbol} programada por ${formatCurrency(amount)}, ${
+            mode === 'OPEN' ? 'al precio de apertura de la próxima sesión' : 'al primer precio que se negocie'
+          }.`,
+        };
       }
 
-      const now = Date.now();
-      const shares = amount / (quote.price * fx);
-      const uid = `${now}_${Math.random().toString(36).slice(2, 8)}`;
-
-      mergeQuote({ ...quote, fetchedAt: quote.fetchedAt || now });
-      updateGame((g) => ({
-        ...g,
-        cashAvailable: Math.max(0, round2(g.cashAvailable - amount)),
-        positions: [
-          {
-            id: `pos_${uid}`,
-            symbol: quote.symbol,
-            name: quote.name,
-            type,
-            shares,
-            entryPrice: quote.price,
-            investedAmount: amount,
-            openedAt: now,
-            currency: quote.currency,
-            entryFx: fx,
-          },
-          ...g.positions,
-        ],
-        tradeHistory: [
-          {
-            id: `trade_${uid}`,
-            symbol: quote.symbol,
-            name: quote.name,
-            type,
-            action: type === 'LONG' ? 'OPEN_LONG' : 'OPEN_SHORT',
-            shares,
-            entryPrice: quote.price,
-            investedAmount: amount,
-            timestamp: now,
-            currency: quote.currency,
-          },
-          ...g.tradeHistory,
-        ],
-      }));
-
+      if (Math.abs(quote.price / seen.price - 1) > PRICE_MOVE_LIMIT) {
+        return { success: false, message: `El precio ha cambiado a ${formatCurrency(quote.price, quote.currency)}. Pulsa otra vez para confirmar.` };
+      }
+      const fx = getFxRate(quote.currency, fresh.rates);
+      if (!fx) return { success: false, message: `No se ha podido obtener el cambio ${quote.currency}/USD. Inténtalo de nuevo.` };
+      const params = { uid: newId(now), symbol: quote.symbol, name: quote.name, type, currency: quote.currency, amount, price: quote.price, fx, t: now };
+      if (!updateGame((g) => openPositionAt(g, params))) return noFunds();
       return {
         success: true,
-        message:
-          type === 'LONG'
-            ? `Has comprado ${shares.toFixed(4)} acciones de ${quote.symbol} por ${formatCurrency(amount)}.`
-            : `Has abierto un corto en ${quote.symbol} por ${formatCurrency(amount)}.`,
+        message: `${type === 'LONG' ? 'Has comprado' : 'Has abierto un corto en'} ${quote.symbol} a ${formatCurrency(quote.price, quote.currency)} por ${formatCurrency(amount)}.`,
       };
     },
-    [mergeQuote, updateGame]
+    [fetchFresh, updateGame]
   );
 
   const closePosition = useCallback(
-    (positionId: string, percentageToClose: number = 100): ActionResult => {
-      const view = summaryRef.current.views.find((p) => p.id === positionId);
-      if (!view) return { success: false, message: 'Posición no encontrada.' };
-      const current = gameRef.current;
-      if (current?.pendingOrders.some((o) => o.kind === 'CLOSE' && o.positionId === positionId)) {
-        return { success: false, message: 'Ya hay una orden de cierre pendiente para esta posición.' };
-      }
+    async (positionId: string, percentageToClose: number = 100): Promise<ActionResult> => {
+      const seen = summaryRef.current.views.find((p) => p.id === positionId);
+      if (!seen) return { success: false, message: 'Posición no encontrada.' };
 
-      if (isMarketClosed(quotesRef.current[view.symbol])) {
-        const now = Date.now();
-        const fraction = Math.min(100, Math.max(1, percentageToClose)) / 100;
-        updateGame((g) => ({
-          ...g,
-          pendingOrders: [
-            ...g.pendingOrders,
-            {
-              id: `ord_${now}_${Math.random().toString(36).slice(2, 8)}`,
-              kind: 'CLOSE',
-              symbol: view.symbol,
-              name: view.name,
-              type: view.type,
-              currency: view.currency || 'USD',
-              createdAt: now,
-              positionId,
-              fraction,
-            },
-          ],
-        }));
+      // Antes de cerrar, aplicar splits, dividendos u órdenes que ya le hubieran tocado
+      const [fresh] = await Promise.all([fetchFresh(seen.symbol), processGame()]);
+      const position = gameRef.current?.positions.find((p) => p.id === positionId);
+      if (!position) return { success: false, message: 'Esta posición ya se había cerrado.' };
+      if (!fresh) return NO_PRICE;
+      const { quote } = fresh;
+      const now = Date.now();
+      const fraction = Math.min(100, Math.max(1, percentageToClose)) / 100;
+
+      const mode = executionMode(quote, now);
+      if (mode !== 'NOW') {
+        if (gameRef.current!.pendingOrders.some((o) => o.positionId === positionId && !o.trigger)) {
+          return { success: false, message: 'Ya hay una orden de cierre pendiente para esta posición.' };
+        }
+        const order: PendingOrder = {
+          id: `ord_${newId(now)}`,
+          kind: 'CLOSE',
+          symbol: position.symbol,
+          name: position.name,
+          type: position.type,
+          currency: position.currency || 'USD',
+          createdAt: now,
+          positionId,
+          fraction,
+          ...(mode === 'FIRST_TRADE' ? { execution: 'FIRST_TRADE' as const } : {}),
+        };
+        updateGame((g) => addOrder(g, order));
         return {
           success: true,
-          message: `Cierre programado (${Math.round(fraction * 100)}%) al precio de apertura del próximo día de mercado.`,
+          message: `Cierre del ${Math.round(fraction * 100)}% programado, ${
+            mode === 'OPEN' ? 'al precio de apertura de la próxima sesión' : 'al próximo precio que se negocie'
+          }.`,
         };
       }
 
-      if (!view.hasPrice) {
-        ensureQuotes([view.symbol], 0);
-        return { success: false, message: `Todavía no hay cotización de ${view.symbol}. Inténtalo en unos segundos.` };
+      if (!seen.hasPrice || Math.abs(quote.price / seen.currentPrice - 1) > PRICE_MOVE_LIMIT) {
+        return { success: false, message: `El precio ha cambiado a ${formatCurrency(quote.price, quote.currency)}. Pulsa otra vez para confirmar.` };
       }
-
-      const fraction = Math.min(100, Math.max(1, percentageToClose)) / 100;
-      const isFull = fraction >= 0.999;
-      const realizedPnL = view.unrealizedPnL * fraction;
-      const cashBack = view.currentValue * fraction;
-      const now = Date.now();
-
-      updateGame((g) => ({
-        ...g,
-        cashAvailable: round2(g.cashAvailable + cashBack),
-        positions: isFull
-          ? g.positions.filter((p) => p.id !== positionId)
-          : g.positions.map((p) =>
-              p.id === positionId
-                ? { ...p, shares: p.shares * (1 - fraction), investedAmount: p.investedAmount * (1 - fraction) }
-                : p
-            ),
-        tradeHistory: [
-          {
-            id: `trade_${now}_${Math.random().toString(36).slice(2, 8)}`,
-            symbol: view.symbol,
-            name: view.name,
-            type: view.type,
-            action: view.type === 'LONG' ? 'CLOSE_LONG' : 'CLOSE_SHORT',
-            shares: view.shares * fraction,
-            entryPrice: view.entryPrice,
-            exitPrice: view.currentPrice,
-            investedAmount: view.investedAmount * fraction,
-            realizedPnL,
-            realizedPnLPercent: view.unrealizedPnLPercent,
-            timestamp: now,
-            currency: view.currency,
-          },
-          ...g.tradeHistory,
-        ],
-      }));
-
-      return {
-        success: true,
-        message: `Posición cerrada. ${realizedPnL >= 0 ? 'Ganancia' : 'Pérdida'}: ${realizedPnL >= 0 ? '+' : ''}${formatCurrency(realizedPnL)}`,
-      };
+      const fx = getFxRate(position.currency || 'USD', fresh.rates);
+      if (!fx) return { success: false, message: 'No se ha podido obtener el tipo de cambio. Inténtalo de nuevo.' };
+      const tradeId = `trade_${newId(now)}`;
+      if (!updateGame((g) => closePositionAt(g, { tradeId, positionId, fraction, price: quote.price, fx, t: now }))) {
+        return { success: false, message: 'Esta posición ya se había cerrado.' };
+      }
+      const pnl = gameRef.current!.tradeHistory.find((t) => t.id === tradeId)?.realizedPnL ?? 0;
+      return { success: true, message: `Posición cerrada. ${pnl >= 0 ? 'Ganancia: +' : 'Pérdida: '}${formatCurrency(pnl)}` };
     },
-    [ensureQuotes, updateGame]
+    [fetchFresh, processGame, updateGame]
+  );
+
+  const setAutoClose = useCallback(
+    async (positionId: string, label: 'STOP_LOSS' | 'TAKE_PROFIT', price: number): Promise<ActionResult> => {
+      const position = gameRef.current?.positions.find((p) => p.id === positionId);
+      if (!position) return { success: false, message: 'Posición no encontrada.' };
+      const fresh = await fetchFresh(position.symbol);
+      if (!fresh) return NO_PRICE;
+      const { quote } = fresh;
+      // Un largo pierde si baja; un corto, si sube
+      const dir = (label === 'STOP_LOSS') === (position.type === 'LONG') ? 'BELOW' : 'ABOVE';
+      if (!(price > 0) || (dir === 'BELOW' ? price >= quote.price : price <= quote.price)) {
+        return {
+          success: false,
+          message: `El precio tiene que estar por ${dir === 'BELOW' ? 'debajo' : 'encima'} del actual (${formatCurrency(quote.price, quote.currency)}).`,
+        };
+      }
+      const now = Date.now();
+      const order: PendingOrder = {
+        id: `ord_${newId(now)}`,
+        kind: 'CLOSE',
+        symbol: position.symbol,
+        name: position.name,
+        type: position.type,
+        currency: position.currency || 'USD',
+        createdAt: now,
+        positionId,
+        fraction: 1,
+        execution: 'TRIGGER',
+        trigger: { price, dir, label },
+      };
+      const ok = updateGame((g) =>
+        addOrder({ ...g, pendingOrders: g.pendingOrders.filter((o) => !(o.positionId === positionId && o.trigger?.label === label)) }, order)
+      );
+      if (!ok) return { success: false, message: 'Esta posición ya se había cerrado.' };
+      return { success: true, message: `Se cerrará sola si ${dir === 'BELOW' ? 'baja' : 'sube'} a ${formatCurrency(price, quote.currency)}.` };
+    },
+    [fetchFresh, updateGame]
   );
 
   const cancelOrder = useCallback(
-    (orderId: string) => {
-      updateGame((g) => {
-        const order = g.pendingOrders.find((o) => o.id === orderId);
-        if (!order) return g;
-        return {
-          ...g,
-          cashAvailable: round2(g.cashAvailable + (order.kind === 'OPEN' ? order.amount || 0 : 0)),
-          pendingOrders: g.pendingOrders.filter((o) => o.id !== orderId),
-        };
-      });
-    },
-    [updateGame]
-  );
+    async (orderId: string): Promise<ActionResult> => {
+      const order = gameRef.current?.pendingOrders.find((o) => o.id === orderId);
+      if (!order) return { success: false, message: 'Esta orden ya no existe.' };
+      const executed: ActionResult = { success: false, message: 'Esta orden ya se ha ejecutado.' };
 
-  // ------------------------------------------------------------------
-  // Órdenes pendientes e histórico diario
-  // ------------------------------------------------------------------
-  const [localDaily, setLocalDaily] = useState<{ gameId: string; points: EquityPoint[] } | null>(null);
-  const historyCheckRef = useRef<{ gameId: string; at: number } | null>(null);
+      // Si su momento ya llegó, la orden se ejecuta: no se puede cancelar sabiendo el precio
+      const [fresh] = await Promise.all([fetchFresh(order.symbol), processGame(0)]);
+      if (!gameRef.current?.pendingOrders.some((o) => o.id === orderId)) return executed;
+      if (!fresh) return { success: false, message: 'No se ha podido comprobar el mercado. Inténtalo de nuevo con conexión.' };
 
-  const processHistoryAndOrders = useCallback(async () => {
-    const current = gameRef.current;
-    if (!current) return;
-    const now = Date.now();
-
-    // 1. Ejecutar órdenes pendientes cuya sesión ya abrió (precio de apertura real)
-    if (current.pendingOrders.length > 0) {
-      const since = Math.min(...current.pendingOrders.map((o) => o.createdAt)) - 3 * DAY_MS;
-      const symbols = symbolsNeeded({ tradeHistory: [], positions: current.positions, pendingOrders: current.pendingOrders });
-      const bars = await fetchDailyBars(symbols, since);
-      if (gameRef.current?.id === current.id) {
-        const { filled } = applyPendingFills(gameRef.current, bars, now);
-        if (filled > 0) updateGame((g) => applyPendingFills(g, bars, now).game);
+      if (order.execution !== 'TRIGGER') {
+        const { quote } = fresh;
+        const now = Date.now();
+        const open = getMarketStatus(quote, now) !== 'CLOSED';
+        let due: boolean;
+        if (order.execution === 'FIRST_TRADE') {
+          // Sin ninguna negociación todavía (salida a bolsa) aún no hay precio que conocer
+          due = open && (executionMode(quote, now) !== 'FIRST_TRADE' || quote.volumeRaw !== 0);
+        } else if (quote.sessionStart) {
+          // En un festivo Yahoo puede anunciar la sesión sin que haya negociación
+          const traded = (quote.marketTime ?? 0) >= quote.sessionStart || now - quote.sessionStart < 45 * 60 * 1000;
+          due = quote.sessionStart > order.createdAt && now >= quote.sessionStart && traded;
+        } else {
+          const exchange = exchangeOf(order.symbol);
+          due = !!exchange && (sessionInfo(exchange, order.createdAt).nextOpen ?? Infinity) <= now;
+        }
+        if (due) return { success: false, message: 'El mercado ya ha abierto: la orden se está ejecutando y no se puede cancelar.' };
       }
-    }
-
-    // 2. Histórico diario: si el servidor aún no lo ha calculado (o va con retraso), reconstruirlo aquí
-    const g = gameRef.current;
-    if (!g || g.id !== current.id) return;
-    const lastServer = g.dailyHistory[g.dailyHistory.length - 1]?.t ?? 0;
-    const check = historyCheckRef.current;
-    const recentlyChecked = check && check.gameId === g.id && now - check.at < 6 * 60 * 60 * 1000;
-    if (now - lastServer > 30 * 60 * 60 * 1000 && !recentlyChecked && g.tradeHistory.length > 0) {
-      historyCheckRef.current = { gameId: g.id, at: now };
-      const start = historyStart(g);
-      const bars = await fetchDailyBars(symbolsNeeded(g), start - 3 * DAY_MS);
-      if (gameRef.current?.id !== g.id) return;
-      const points = reconstructDailyHistory({ start, initialCash: g.initialCash, trades: g.tradeHistory, bars, now });
-      setLocalDaily({ gameId: g.id, points });
-    }
-  }, [updateGame]);
-
-  useEffect(() => {
-    if (!activeGameId) return;
-    processHistoryAndOrders();
-    const interval = setInterval(() => {
-      if (document.visibilityState === 'visible') processHistoryAndOrders();
-    }, HISTORY_CHECK_MS);
-    return () => clearInterval(interval);
-  }, [activeGameId, processHistoryAndOrders]);
+      return updateGame((g) => removeOrder(g, orderId)) ? { success: true, message: 'Orden cancelada.' } : executed;
+    },
+    [fetchFresh, processGame, updateGame]
+  );
 
   const netWorthHistory = useMemo(() => {
     if (!game) return [];
     const daily =
-      localDaily && localDaily.gameId === game.id && (localDaily.points.at(-1)?.t ?? 0) > (game.dailyHistory.at(-1)?.t ?? 0)
+      localDaily && localDaily.gameId === game.id && localDaily.startedAt === game.startedAt && (localDaily.points.at(-1)?.t ?? 0) > (game.dailyHistory.at(-1)?.t ?? 0)
         ? localDaily.points
         : game.dailyHistory;
-    const start = historyStart(game);
     return mergeHistories(
-      daily.filter((p) => p.t >= start),
+      daily.filter((p) => p.t >= game.startedAt),
       game.equityHistory
     );
   }, [game, localDaily]);
@@ -840,15 +982,8 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   const resetAccount = useCallback(() => {
     const now = Date.now();
-    updateGame((g) => ({
-      ...g,
-      cashAvailable: g.initialCash,
-      positions: [],
-      tradeHistory: [],
-      pendingOrders: [],
-      dailyHistory: [],
-      equityHistory: [{ t: now, v: g.initialCash }],
-    }));
+    updateGame((g) => resetGame(g, now));
+    setLocalDaily(null);
   }, [updateGame]);
 
   // ------------------------------------------------------------------
@@ -877,6 +1012,8 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     renameActiveGame,
     setActiveGamePin,
     syncStatus,
+    notice,
+    dismissNotice,
 
     initialCash: game?.initialCash ?? DEFAULT_INITIAL_CASH,
     cashAvailable: game?.cashAvailable ?? 0,
@@ -905,6 +1042,9 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
     openPosition,
     closePosition,
+    setAutoClose,
+    autoOrdersEnabled,
+    toggleAutoOrders,
     toggleWatchlist,
     resetAccount,
     cancelOrder,

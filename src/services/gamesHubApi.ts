@@ -110,15 +110,17 @@ export function getCachedGame(id: string): GameSaveData | null {
   if (!raw || !raw.id) return null;
   const createdAt = Number(raw.createdAt) || Date.now();
   const initialCash = Number(raw.initialCash) || DEFAULT_INITIAL_CASH;
+  const startedAt = Number(raw.startedAt) || createdAt;
   return {
     id: raw.id,
+    startedAt,
     name: raw.name || `Partida ${raw.id}`,
     createdAt,
     updatedAt: Number(raw.updatedAt) || createdAt,
     initialCash,
     cashAvailable: Number(raw.cashAvailable) || 0,
     cashInvested: Number(raw.cashInvested) || 0,
-    totalNetWorth: Number(raw.totalNetWorth) || initialCash,
+    totalNetWorth: Number(raw.totalNetWorth ?? initialCash) || 0,
     totalPnL: Number(raw.totalPnL) || 0,
     totalPnLPercent: Number(raw.totalPnLPercent) || 0,
     positionsCount: Number(raw.positionsCount) || 0,
@@ -126,15 +128,20 @@ export function getCachedGame(id: string): GameSaveData | null {
     positions: (raw.positions || []).map(sanitizePosition).filter(Boolean),
     tradeHistory: (raw.tradeHistory || []).map(sanitizeTrade).filter(Boolean),
     watchlist: (raw.watchlist || []).filter((s: unknown) => typeof s === 'string' && !String(s).startsWith('__SEC:')),
-    equityHistory: sanitizeEquityHistory(raw.equityHistory, createdAt, initialCash),
+    equityHistory: sanitizeEquityHistory(raw.equityHistory, startedAt, initialCash),
     pendingOrders: (raw.pendingOrders || []).map(sanitizePendingOrder).filter(Boolean),
     dailyHistory: Array.isArray(raw.dailyHistory) ? raw.dailyHistory : [],
   };
 }
 
+function toSummary(game: GameSaveData): GameSummary {
+  const { positions, tradeHistory, watchlist, equityHistory, pendingOrders, dailyHistory, startedAt, ...summary } = game;
+  return summary;
+}
+
 function cacheGame(game: GameSaveData) {
   writeJson(`${LOCAL_GAMES_PREFIX}${game.id}`, game);
-  const { positions, tradeHistory, watchlist, equityHistory, pendingOrders, dailyHistory, ...summary } = game;
+  const summary = toSummary(game);
   writeJson(REGISTRY_KEY, [summary, ...readJson<GameSummary[]>(REGISTRY_KEY, []).filter((g) => g.id !== game.id)]);
 }
 
@@ -165,7 +172,13 @@ export async function fetchRanking(): Promise<RankingEntry[] | null> {
 }
 
 export type LoadGameResult =
-  | { status: 'ok'; game: GameSaveData; fromCache: boolean }
+  | {
+      status: 'ok';
+      game: GameSaveData;
+      fromCache: boolean;
+      /** Había cambios de este dispositivo sin guardar, pero la partida ya había cambiado en otro: se han perdido */
+      discardedLocal?: boolean;
+    }
   | { status: 'not_found' }
   | { status: 'needs_pin'; summary: GameSummary }
   | { status: 'offline' };
@@ -180,22 +193,32 @@ export async function loadGame(id: string): Promise<LoadGameResult> {
 
   const game = remote.game;
   if (game.hasPin && !getToken(id)) {
-    const { positions, tradeHistory, watchlist, equityHistory, pendingOrders, dailyHistory, ...summary } = game;
-    return { status: 'needs_pin', summary };
+    return { status: 'needs_pin', summary: toSummary(game) };
   }
 
-  // Si hay cambios locales sin subir más recientes que la nube, mandan los locales
-  if (cached && hasPendingSync(id) && cached.updatedAt > game.updatedAt) {
-    return { status: 'ok', game: { ...cached, hasPin: game.hasPin, dailyHistory: game.dailyHistory }, fromCache: true };
+  // Cambios locales sin subir: valen si nadie ha guardado encima de la versión de la que partían
+  // (`updatedAt` es siempre la versión del servidor)
+  let discardedLocal = false;
+  if (cached && hasPendingSync(id)) {
+    if (cached.updatedAt >= game.updatedAt) {
+      return {
+        status: 'ok',
+        game: { ...cached, updatedAt: game.updatedAt, hasPin: game.hasPin, dailyHistory: cached.startedAt > game.startedAt ? [] : game.dailyHistory },
+        fromCache: true,
+      };
+    }
+    discardedLocal = true;
+    setPending(id, false);
   }
   cacheGame(game);
-  return { status: 'ok', game, fromCache: false };
+  return { status: 'ok', game, fromCache: false, discardedLocal };
 }
 
 export interface GameOpResult {
   ok: boolean;
   game?: GameSaveData;
   updatedAt?: number;
+  startedAt?: number;
   error?: string;
   needsPin?: boolean;
 }
@@ -222,6 +245,8 @@ export function describeGameError(r: RpcResult | { error?: string; retry_after?:
       return 'La partida es demasiado grande para guardarse.';
     case 'MIGRATION_MISSING':
       return 'Falta actualizar la base de datos (migración SQL pendiente).';
+    case 'INVALID_TRADES':
+      return 'El servidor no ha aceptado la operación porque los datos no cuadran.';
     case 'NETWORK':
       return 'Sin conexión. Inténtalo de nuevo.';
     default:
@@ -241,6 +266,7 @@ export async function createGame(name: string, initialCash: number, pin?: string
     const now = res.updated_at || Date.now();
     const game: GameSaveData = {
       id,
+      startedAt: now,
       name: name.trim().slice(0, 40) || `Partida ${id}`,
       createdAt: now,
       updatedAt: now,
@@ -289,21 +315,33 @@ export async function joinGame(rawId: string, pin?: string): Promise<GameOpResul
   return { ok: false, error: describeGameError({ error: loaded.status === 'not_found' ? 'NOT_FOUND' : 'NETWORK' }) };
 }
 
-/** Guarda en local al instante y sube a la nube. */
-export async function saveGame(game: GameSaveData): Promise<GameOpResult> {
+/** Guarda en este dispositivo, marcada como pendiente de subir (por si se cierra la app o no hay conexión). */
+export function cachePending(game: GameSaveData) {
   cacheGame(game);
   setPending(game.id, true);
+}
+
+/** Deja en este dispositivo la versión del servidor, sin nada pendiente. */
+export function cacheSynced(game: GameSaveData) {
+  cacheGame(game);
+  setPending(game.id, false);
+}
+
+/**
+ * Sube la partida. Errores a tratar por quien llama: CONFLICT (otro dispositivo guardó antes)
+ * e INVALID_TRADES (el servidor no acepta las operaciones).
+ */
+export async function saveGame(game: GameSaveData): Promise<GameOpResult> {
+  cachePending(game);
   const res = await gamesRpc.save(game, getToken(game.id));
-  if (res.ok) {
-    setPending(game.id, false);
-    return { ok: true, updatedAt: res.updated_at };
-  }
+  if (res.ok) return { ok: true, updatedAt: res.updated_at, startedAt: res.started_at };
   if (res.error === 'UNAUTHORIZED') {
     setToken(game.id, null);
     setPending(game.id, false);
     return { ok: false, error: describeGameError(res), needsPin: true };
   }
   if (res.error === 'NOT_FOUND') setPending(game.id, false);
+  if (res.detail) console.warn('[sg_save_game]', res.detail);
   return { ok: false, error: res.error || 'SERVER' };
 }
 

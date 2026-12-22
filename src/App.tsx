@@ -22,7 +22,7 @@ function ViewFallback() {
 }
 
 function AppContent() {
-  const { positions, isLobbyOpen } = useTrading();
+  const { positions, isLobbyOpen, notice, dismissNotice, syncStatus } = useTrading();
   const [activeTab, setActiveTab] = useState<TabType>('portfolio');
   const [selectedSymbol, setSelectedSymbol] = useState<string | null>(null);
   const [isSearchOpen, setIsSearchOpen] = useState<boolean>(false);
@@ -58,6 +58,20 @@ function AppContent() {
           title={getHeaderTitle()}
           onOpenSearch={() => setIsSearchOpen(true)}
         />
+      )}
+
+      {/* Avisos de sincronización */}
+      {(notice || syncStatus === 'offline') && (
+        <div className="w-full max-w-md mx-auto px-4 pt-2" role="status">
+          <div className="p-3 rounded-2xl bg-ios-orange/15 border border-ios-orange/30 text-xs font-medium text-zinc-900 dark:text-zinc-50 flex items-start justify-between gap-2">
+            <span>{notice ?? 'Sin conexión: ves los últimos datos guardados. Tus cambios se subirán cuando vuelva.'}</span>
+            {notice && (
+              <button type="button" onClick={dismissNotice} className="font-bold text-ios-orange shrink-0 ios-active">
+                Entendido
+              </button>
+            )}
+          </div>
+        </div>
       )}
 
       {/* Main Screen Content */}

@@ -31,3 +31,6 @@ dist-ssr
 
 # Supabase CLI
 supabase/.temp/
+
+# Caché de TypeScript
+*.tsbuildinfo

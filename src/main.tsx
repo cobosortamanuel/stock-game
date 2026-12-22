@@ -7,14 +7,16 @@ import { initVersionChecker } from './services/versionChecker'
 // Initialize Auto-Update version detection
 initVersionChecker();
 
-// Register Service Worker with dynamic base path for GitHub Pages / custom domains
-if ('serviceWorker' in navigator) {
-  window.addEventListener('load', () => {
-    const base = (import.meta as any).env?.BASE_URL || './';
-    const swUrl = `${base}sw.js`;
-    navigator.serviceWorker.register(swUrl).catch((err) => {
-      console.log('SW registration note:', err);
-    });
+// Service worker (sólo en la app publicada): guarda la app para poder abrirla sin conexión
+if ('serviceWorker' in navigator && import.meta.env.PROD) {
+  window.addEventListener('load', async () => {
+    try {
+      await navigator.serviceWorker.register(`${import.meta.env.BASE_URL}sw.js`);
+      const registration = await navigator.serviceWorker.ready;
+      registration.active?.postMessage({ type: 'PRECACHE' });
+    } catch (err) {
+      console.log('Service worker no disponible:', err);
+    }
   });
 }
 

@@ -1,4 +1,4 @@
-import { EquityPoint, GameSaveData, GameSummary } from '../types/market';
+import { EquityPoint, GameSaveData, GameSummary, PendingOrder, Position } from '../types/market';
 import { sanitizeEquityHistory, sanitizePosition, sanitizeTrade } from '../lib/portfolio';
 import { sanitizePendingOrder } from '../lib/history';
 
@@ -15,7 +15,12 @@ const SUMMARY_COLUMNS =
   'id,name,initial_cash,cash_available,cash_invested,total_net_worth,total_pnl,total_pnl_percent,positions_count,has_pin,created_at,updated_at';
 
 export interface RankingEntry extends GameSummary {
+  startedAt: number;
   dailyHistory: EquityPoint[];
+  positions: Position[];
+  pendingOrders: PendingOrder[];
+  /** Operaciones cuyo precio no coincide con ninguno real (lo comprueba la tarea diaria) */
+  unverifiedTrades: number;
 }
 
 function rowToSummary(row: any): GameSummary {
@@ -28,7 +33,7 @@ function rowToSummary(row: any): GameSummary {
     initialCash,
     cashAvailable: Number(row.cash_available) || 0,
     cashInvested: Number(row.cash_invested) || 0,
-    totalNetWorth: Number(row.total_net_worth) || initialCash,
+    totalNetWorth: Number(row.total_net_worth ?? initialCash) || 0,
     totalPnL: Number(row.total_pnl) || 0,
     totalPnLPercent: Number(row.total_pnl_percent) || 0,
     positionsCount: Number(row.positions_count) || 0,
@@ -42,18 +47,42 @@ function cleanPoints(raw: any): EquityPoint[] {
     : [];
 }
 
+const cleanPositions = (raw: any): Position[] => (Array.isArray(raw) ? raw : []).map(sanitizePosition).filter(Boolean) as Position[];
+const cleanOrders = (raw: any): PendingOrder[] => (Array.isArray(raw) ? raw : []).map(sanitizePendingOrder).filter(Boolean) as PendingOrder[];
+
 export function rowToGame(row: any): GameSaveData {
   const summary = rowToSummary(row);
+  const startedAt = Number(row.started_at) || summary.createdAt;
   return {
     ...summary,
-    positions: (Array.isArray(row.positions) ? row.positions : []).map(sanitizePosition).filter(Boolean) as any,
+    startedAt,
+    positions: cleanPositions(row.positions),
     tradeHistory: (Array.isArray(row.trade_history) ? row.trade_history : []).map(sanitizeTrade).filter(Boolean) as any,
     watchlist: Array.isArray(row.watchlist)
       ? row.watchlist.filter((s: unknown) => typeof s === 'string' && s.trim() && !s.startsWith('__SEC:'))
       : [],
-    equityHistory: sanitizeEquityHistory(row.equity_history, summary.createdAt, summary.initialCash),
-    pendingOrders: (Array.isArray(row.pending_orders) ? row.pending_orders : []).map(sanitizePendingOrder).filter(Boolean) as any,
-    dailyHistory: cleanPoints(row.daily_history),
+    equityHistory: sanitizeEquityHistory(row.equity_history, startedAt, summary.initialCash),
+    pendingOrders: cleanOrders(row.pending_orders),
+    dailyHistory: cleanPoints(row.daily_history).filter((p) => p.t >= startedAt),
+  };
+}
+
+/** Lo que se envía al guardar. `base_updated_at` es la versión sobre la que se hicieron los cambios. */
+export function stateForSave(game: GameSaveData) {
+  return {
+    base_updated_at: game.updatedAt,
+    name: game.name,
+    initial_cash: game.initialCash,
+    cash_available: game.cashAvailable,
+    cash_invested: game.cashInvested,
+    total_net_worth: game.totalNetWorth,
+    total_pnl: game.totalPnL,
+    total_pnl_percent: game.totalPnLPercent,
+    positions: game.positions,
+    trade_history: game.tradeHistory,
+    watchlist: game.watchlist,
+    equity_history: game.equityHistory,
+    pending_orders: game.pendingOrders,
   };
 }
 
@@ -75,10 +104,26 @@ export async function fetchGameSummaries(ids?: string[]): Promise<GameSummary[] 
   return rows ? rows.map(rowToSummary) : null;
 }
 
-/** Ranking: resúmenes + histórico diario (para la clasificación por periodos). */
+const RANKING_COLUMNS = `${SUMMARY_COLUMNS},daily_history,positions,pending_orders`;
+
+/** Ranking: resúmenes, histórico diario (periodos) y posiciones (para valorarlas todas con precios en vivo). */
 export async function fetchRankingEntries(): Promise<RankingEntry[] | null> {
-  const rows = await rest(`games?select=${SUMMARY_COLUMNS},daily_history&order=total_net_worth.desc&limit=500`);
-  return rows ? rows.map((r) => ({ ...rowToSummary(r), dailyHistory: cleanPoints(r.daily_history) })) : null;
+  const query = (columns: string) => rest(`games?select=${columns}&order=total_pnl_percent.desc&limit=500`);
+  // Sin la migración 20261222 esas dos columnas no existen todavía
+  const rows = (await query(`${RANKING_COLUMNS},started_at,audit`)) ?? (await query(RANKING_COLUMNS));
+  if (!rows) return null;
+  return rows.map((r) => {
+    const summary = rowToSummary(r);
+    const startedAt = Number(r.started_at) || summary.createdAt;
+    return {
+      ...summary,
+      startedAt,
+      dailyHistory: cleanPoints(r.daily_history).filter((p) => p.t >= startedAt),
+      positions: cleanPositions(r.positions),
+      pendingOrders: cleanOrders(r.pending_orders),
+      unverifiedTrades: Array.isArray(r.audit?.issues) ? r.audit.issues.length : 0,
+    };
+  });
 }
 
 export type FetchGameResult = { status: 'ok'; game: GameSaveData } | { status: 'not_found' } | { status: 'offline' };
@@ -95,6 +140,9 @@ export interface RpcResult {
   error?: string;
   token?: string | null;
   updated_at?: number;
+  started_at?: number;
+  /** Motivo técnico del rechazo (INVALID_TRADES) */
+  detail?: string;
   retry_after?: number;
   attempts_left?: number;
 }
@@ -124,24 +172,7 @@ export const gamesRpc = {
     callRpc('sg_create_game', { p_id: id, p_name: name, p_initial_cash: initialCash, p_pin: pin || null }),
 
   save: (game: GameSaveData, token: string | null) =>
-    callRpc('sg_save_game', {
-      p_id: game.id,
-      p_token: token,
-      p_state: {
-        name: game.name,
-        initial_cash: game.initialCash,
-        cash_available: game.cashAvailable,
-        cash_invested: game.cashInvested,
-        total_net_worth: game.totalNetWorth,
-        total_pnl: game.totalPnL,
-        total_pnl_percent: game.totalPnLPercent,
-        positions: game.positions,
-        trade_history: game.tradeHistory,
-        watchlist: game.watchlist,
-        equity_history: game.equityHistory,
-        pending_orders: game.pendingOrders,
-      },
-    }),
+    callRpc('sg_save_game', { p_id: game.id, p_token: token, p_state: stateForSave(game) }),
 
   unlock: (id: string, pin: string) => callRpc('sg_unlock_game', { p_id: id, p_pin: pin }),
 

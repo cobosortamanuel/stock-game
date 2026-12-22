@@ -1,32 +1,24 @@
-# React + TypeScript + Vite
+# Stock Game
 
-This template provides a minimal setup to get React working in Vite with HMR and some Oxlint rules.
+Juego de inversión en bolsa con dinero ficticio y **precios reales** de todo el mundo (Yahoo Finance). Es una web instalable en el móvil: compras, ventas en corto, varias partidas, ranking y sincronización entre dispositivos.
 
-Currently, two official plugins are available:
+**Jugar:** https://cobosortamanuel.github.io/stock-game/
 
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Oxc](https://oxc.rs)
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/)
+## Desarrollo
 
-## React Compiler
-
-The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
-
-## Expanding the Oxlint configuration
-
-If you are developing a production application, we recommend enabling type-aware lint rules by installing `oxlint-tsgolint` and editing `.oxlintrc.json`:
-
-```json
-{
-  "$schema": "./node_modules/oxlint/configuration_schema.json",
-  "plugins": ["react", "typescript", "oxc"],
-  "options": {
-    "typeAware": true
-  },
-  "rules": {
-    "react/rules-of-hooks": "error",
-    "react/only-export-components": ["warn", { "allowConstantExport": true }]
-  }
-}
+```bash
+npm install
+npm run dev            # http://localhost:5173 (también desde el móvil en la misma red)
+npm test               # cálculos de dinero y SQL del servidor (Postgres en memoria)
+npm run build          # comprueba tipos y compila en dist/
+npm run check-catalog  # avisa de empresas del catálogo que ya no cotizan
 ```
 
-See the [Oxlint rules documentation](https://oxc.rs/docs/guide/usage/linter/rules) for the full list of rules and categories.
+## Publicación
+
+1. **Web:** al subir cambios a `main`, GitHub Actions pasa las pruebas y publica en GitHub Pages.
+2. **Función de mercado** (`supabase/functions/market`), sólo si ha cambiado:
+   `npx supabase functions deploy market --project-ref vvxfewktdsltzsxfumio --no-verify-jwt`
+3. **Base de datos** (`supabase/migrations`): ejecutar a mano, en orden, los archivos nuevos en Supabase > SQL Editor.
+
+Los detalles técnicos están en [CLAUDE.md](CLAUDE.md).

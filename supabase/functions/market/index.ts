@@ -2,7 +2,7 @@
 // Es la única copia del código: la app la usa en producción (GitHub Pages) y el
 // servidor de desarrollo de Vite la carga en local para servir /api/market.
 //
-// GET ?symbol=AAPL&range=1d&interval=5m   -> gráfica + cotización
+// GET ?symbol=AAPL&range=1d&interval=5m   -> gráfica + cotización (en velas diarias, también dividendos y splits)
 // GET ?symbols=AAPL,MSFT,SAN.MC           -> cotizaciones en lote (hasta 100)
 // GET ?q=apple                             -> búsqueda de símbolos
 // GET ?screener=most_actives&count=50      -> listas reales (ver SCREENERS)
@@ -108,10 +108,12 @@ export default async function handler(req: Request): Promise<Response> {
     if (!SYMBOL_RE.test(symbol)) return json({ error: 'Símbolo no válido' }, 400);
     if (!RANGES.has(range) || !INTERVALS.has(interval)) return json({ error: 'Rango o intervalo no válido' }, 400);
 
-    const r = await yahoo(`/v8/finance/chart/${encodeURIComponent(symbol)}?range=${range}&interval=${interval}`);
+    const r = await yahoo(`/v8/finance/chart/${encodeURIComponent(symbol)}?range=${range}&interval=${interval}${interval === '1d' ? '&events=div%2Csplits' : ''}`);
     if (!r.ok) return json({ error: `Yahoo HTTP ${r.status}` }, r.status === 404 ? 404 : 502);
     const intraday = range === '1d' || range === '2d';
-    return json(r.data, 200, intraday ? 15 : 300);
+    // Las velas de 5 min y las diarias recientes deciden cuándo se ejecuta una orden: caché corta
+    const recent = interval === '5m' || (interval === '1d' && range === '5d');
+    return json(r.data, 200, intraday ? 15 : recent ? 60 : 300);
   } catch (err: any) {
     return json({ error: err?.message || 'Error interno' }, 500);
   }

@@ -1,28 +1,26 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { Briefcase, ChevronRight, History, Loader2, Lock, LogIn, RefreshCw, Search, Trophy, X } from 'lucide-react';
+import { AlertTriangle, Briefcase, ChevronRight, History, LineChart, Loader2, Lock, LogIn, RefreshCw, Search, Trophy, X } from 'lucide-react';
 import { useTrading } from '../context/TradingContext';
-import { GameSaveData, GameSummary } from '../types/market';
+import { ChartPoint, GameSaveData, GameSummary } from '../types/market';
 import { formatCurrency, formatPercent, formatTimeAgo } from '../services/marketApi';
 import { fetchRanking, getJoinedIds } from '../services/gamesHubApi';
 import { fetchGame, RankingEntry } from '../services/supabaseService';
-import { equityValueAt, valuePosition } from '../lib/portfolio';
+import { summarizePortfolio, valuePosition } from '../lib/portfolio';
+import { reservedCash } from '../lib/engine';
+import { returnSince } from '../lib/stats';
 import { SegmentedControl } from '../components/common/SegmentedControl';
+import { StockChart } from '../components/common/StockChart';
+import { JoinGameSheet } from '../components/common/JoinGameSheet';
 
 type RankPeriod = 'ALL' | '1M' | '1W';
+type DetailTab = 'positions' | 'chart' | 'history';
 const PERIOD_DAYS: Record<RankPeriod, number> = { ALL: 0, '1M': 30, '1W': 7 };
 const PERIOD_LABEL: Record<RankPeriod, string> = { ALL: 'desde el inicio', '1M': 'en 30 días', '1W': 'en 7 días' };
+const TAB_LABEL: Record<DetailTab, string> = { positions: 'Posiciones', chart: 'Gráfica', history: 'Historial' };
+const TAB_ICON = { positions: Briefcase, chart: LineChart, history: History };
 
-/** Rentabilidad de una partida en el periodo, con su histórico diario real. */
-function periodReturn(game: RankingEntry, period: RankPeriod, now: number): number {
-  let base = game.initialCash;
-  if (period !== 'ALL') {
-    const from = now - PERIOD_DAYS[period] * 24 * 60 * 60 * 1000;
-    const history = game.dailyHistory.filter((p) => p.t >= game.createdAt);
-    if (history.length > 0 && history[0].t <= from) base = equityValueAt(history, from);
-  }
-  return base > 0 ? ((game.totalNetWorth - base) / base) * 100 : 0;
-}
-import { JoinGameSheet } from '../components/common/JoinGameSheet';
+/** Precios de hace como mucho esto: todas las partidas se comparan en el mismo momento */
+const RANKING_QUOTE_AGE_MS = 45_000;
 
 export const RankingView: React.FC = () => {
   const { activeGameId, switchGame, liveQuotes, fxRates, ensureQuotes } = useTrading();
@@ -35,7 +33,7 @@ export const RankingView: React.FC = () => {
 
   const [selected, setSelected] = useState<GameSaveData | null>(null);
   const [isLoadingDetail, setIsLoadingDetail] = useState(false);
-  const [detailTab, setDetailTab] = useState<'positions' | 'history'>('positions');
+  const [detailTab, setDetailTab] = useState<DetailTab>('positions');
   const [joinTarget, setJoinTarget] = useState<GameSummary | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
 
@@ -44,11 +42,14 @@ export const RankingView: React.FC = () => {
     try {
       const list = await fetchRanking();
       setLoadError(!list);
-      if (list) setGames(list);
+      if (list) {
+        setGames(list);
+        ensureQuotes(Array.from(new Set(list.flatMap((g) => g.positions.map((p) => p.symbol)))), RANKING_QUOTE_AGE_MS);
+      }
     } finally {
       setIsLoading(false);
     }
-  }, []);
+  }, [ensureQuotes]);
 
   useEffect(() => {
     load();
@@ -58,13 +59,18 @@ export const RankingView: React.FC = () => {
     return () => clearInterval(interval);
   }, [load]);
 
-  // Clasificación por rentabilidad (cada partida puede empezar con un capital distinto)
+  // Clasificación por rentabilidad (cada partida puede empezar con un capital distinto), con todas
+  // las carteras valoradas ahora mismo. Si falta algún precio, el último patrimonio guardado.
   const ranked = useMemo(() => {
-    const now = Date.now();
+    const from = period === 'ALL' ? null : Date.now() - PERIOD_DAYS[period] * 24 * 60 * 60 * 1000;
     return games
-      .map((g) => ({ ...g, periodPct: periodReturn(g, period, now) }))
-      .sort((a, b) => b.periodPct - a.periodPct);
-  }, [games, period]);
+      .map((g) => {
+        const live = summarizePortfolio(g.positions, g.cashAvailable, g.initialCash, liveQuotes, fxRates, reservedCash(g));
+        const totalNetWorth = live.views.every((v) => v.hasPrice) ? live.totalNetWorth : g.totalNetWorth;
+        return { ...g, totalNetWorth, periodPct: returnSince(g.dailyHistory, g.initialCash, totalNetWorth, from) };
+      })
+      .sort((a, b) => Number(a.unverifiedTrades > 0) - Number(b.unverifiedTrades > 0) || b.periodPct - a.periodPct);
+  }, [games, period, liveQuotes, fxRates]);
 
   const rankOf = useMemo(() => new Map(ranked.map((g, i) => [g.id, i + 1])), [ranked]);
 
@@ -77,7 +83,7 @@ export const RankingView: React.FC = () => {
     setActionError(null);
     setDetailTab('positions');
     setIsLoadingDetail(true);
-    setSelected({ ...summary, positions: [], tradeHistory: [], watchlist: [], equityHistory: [], pendingOrders: [], dailyHistory: [] });
+    setSelected({ ...summary, startedAt: summary.createdAt, positions: [], tradeHistory: [], watchlist: [], equityHistory: [], pendingOrders: [], dailyHistory: [] });
     try {
       const res = await fetchGame(summary.id);
       if (res.status === 'ok') {
@@ -109,6 +115,22 @@ export const RankingView: React.FC = () => {
     () => (selected ? selected.positions.map((p) => valuePosition(p, liveQuotes[p.symbol], fxRates)) : []),
     [selected, liveQuotes, fxRates]
   );
+
+  // El patrimonio del detalle es el mismo que el de la lista
+  const selectedRow = selected ? ranked.find((g) => g.id === selected.id) : undefined;
+  const selectedNetWorth = selectedRow?.totalNetWorth ?? selected?.totalNetWorth ?? 0;
+  const selectedReturn = selected ? returnSince([], selected.initialCash, selectedNetWorth, null) : 0;
+  const selectedChart = useMemo<ChartPoint[]>(() => {
+    if (!selected || !(selectedNetWorth > 0)) return [];
+    const now = Date.now();
+    return [{ t: selected.startedAt, v: selected.initialCash }, ...selected.dailyHistory.filter((p) => p.t > selected.startedAt && p.t < now - 60_000), { t: now, v: selectedNetWorth }].map(
+      (p) => ({
+        timestamp: p.t,
+        dateStr: new Date(p.t).toLocaleDateString('es-ES', { day: 'numeric', month: 'short', year: '2-digit' }),
+        price: Math.round(p.v * 100) / 100,
+      })
+    );
+  }, [selected, selectedNetWorth]);
 
   return (
     <div className="space-y-4 pb-24 max-w-md mx-auto px-4 pt-2">
@@ -172,6 +194,7 @@ export const RankingView: React.FC = () => {
               const rank = rankOf.get(game.id) ?? 0;
               const isActive = game.id === activeGameId;
               const isUp = game.periodPct >= 0;
+              const isUnverified = game.unverifiedTrades > 0;
               return (
                 <button
                   key={game.id}
@@ -184,10 +207,10 @@ export const RankingView: React.FC = () => {
                   <div className="flex items-center gap-3 min-w-0">
                     <div
                       className={`w-8 h-8 rounded-xl flex items-center justify-center font-bold text-xs shrink-0 bg-zinc-100 dark:bg-zinc-800 ${
-                        rank <= 3 ? 'text-zinc-900 dark:text-zinc-50 ring-1 ring-black/5 dark:ring-white/10 shadow-sm' : 'text-zinc-400 font-mono'
+                        rank <= 3 && !isUnverified ? 'text-zinc-900 dark:text-zinc-50 ring-1 ring-black/5 dark:ring-white/10 shadow-sm' : 'text-zinc-400 font-mono'
                       }`}
                     >
-                      {rank === 1 ? '🥇' : rank === 2 ? '🥈' : rank === 3 ? '🥉' : `#${rank}`}
+                      {isUnverified ? '—' : rank === 1 ? '🥇' : rank === 2 ? '🥈' : rank === 3 ? '🥉' : `#${rank}`}
                     </div>
                     <div className="min-w-0">
                       <div className="flex items-center gap-1.5">
@@ -197,9 +220,16 @@ export const RankingView: React.FC = () => {
                           <span className="px-1.5 py-0.5 rounded-md bg-ios-blue/15 text-ios-blue text-[9px] font-bold uppercase tracking-wider">Tú</span>
                         )}
                       </div>
-                      <span className="text-[11px] text-zinc-400 font-medium">
-                        {game.positionsCount} posiciones · {formatTimeAgo(game.updatedAt)}
-                      </span>
+                      {isUnverified ? (
+                        <span className="text-[11px] text-ios-orange font-medium flex items-center gap-1">
+                          <AlertTriangle className="w-3 h-3 shrink-0" />
+                          Operaciones con precios no reales
+                        </span>
+                      ) : (
+                        <span className="text-[11px] text-zinc-400 font-medium">
+                          {game.positionsCount} posiciones · {formatTimeAgo(game.updatedAt)}
+                        </span>
+                      )}
                     </div>
                   </div>
                   <div className="flex items-center gap-2 text-right shrink-0">
@@ -217,7 +247,7 @@ export const RankingView: React.FC = () => {
           </div>
         )}
         <p className="text-[10px] text-zinc-400 text-center px-4">
-          Ordenado por rentabilidad, porque cada partida puede empezar con un capital distinto. El patrimonio se actualiza cada día al cierre y cuando el jugador usa la app.
+          Ordenado por rentabilidad, porque cada partida puede empezar con un capital distinto. Todas las carteras se valoran con los precios de ahora mismo.
         </p>
       </div>
 
@@ -249,12 +279,12 @@ export const RankingView: React.FC = () => {
             <div className="p-4 bg-white dark:bg-ios-card-dark border-b border-black/5 dark:border-white/5 grid grid-cols-3 gap-2 text-center">
               <div>
                 <span className="text-[10px] uppercase font-bold text-zinc-400 block tracking-wider">Patrimonio</span>
-                <span className="text-sm font-black font-mono text-zinc-900 dark:text-zinc-50">{formatCurrency(selected.totalNetWorth)}</span>
+                <span className="text-sm font-black font-mono text-zinc-900 dark:text-zinc-50">{formatCurrency(selectedNetWorth)}</span>
               </div>
               <div>
                 <span className="text-[10px] uppercase font-bold text-zinc-400 block tracking-wider">Rentabilidad</span>
-                <span className={`text-sm font-black font-mono ${selected.totalPnLPercent >= 0 ? 'text-ios-green' : 'text-ios-red'}`}>
-                  {formatPercent(selected.totalPnLPercent)}
+                <span className={`text-sm font-black font-mono ${selectedReturn >= 0 ? 'text-ios-green' : 'text-ios-red'}`}>
+                  {formatPercent(selectedReturn)}
                 </span>
               </div>
               <div>
@@ -264,27 +294,36 @@ export const RankingView: React.FC = () => {
             </div>
 
             <div className="flex border-b border-black/5 dark:border-white/10 px-4 pt-2 gap-2">
-              {(['positions', 'history'] as const).map((tab) => (
-                <button
-                  key={tab}
-                  type="button"
-                  onClick={() => setDetailTab(tab)}
-                  className={`pb-2.5 px-3 text-xs font-bold flex items-center gap-1.5 border-b-2 transition-colors ${
-                    detailTab === tab ? 'border-ios-blue text-ios-blue' : 'border-transparent text-zinc-400 hover:text-zinc-600'
-                  }`}
-                >
-                  {tab === 'positions' ? <Briefcase className="w-3.5 h-3.5" /> : <History className="w-3.5 h-3.5" />}
-                  <span>
-                    {tab === 'positions' ? `Posiciones (${selected.positions.length})` : `Historial (${selected.tradeHistory.length})`}
-                  </span>
-                </button>
-              ))}
+              {(Object.keys(TAB_LABEL) as DetailTab[]).map((tab) => {
+                const Icon = TAB_ICON[tab];
+                const count = tab === 'positions' ? selected.positions.length : tab === 'history' ? selected.tradeHistory.length : null;
+                return (
+                  <button
+                    key={tab}
+                    type="button"
+                    onClick={() => setDetailTab(tab)}
+                    className={`pb-2.5 px-2 text-xs font-bold flex items-center gap-1.5 border-b-2 transition-colors ${
+                      detailTab === tab ? 'border-ios-blue text-ios-blue' : 'border-transparent text-zinc-400 hover:text-zinc-600'
+                    }`}
+                  >
+                    <Icon className="w-3.5 h-3.5" />
+                    <span>
+                      {TAB_LABEL[tab]}
+                      {count !== null && ` (${count})`}
+                    </span>
+                  </button>
+                );
+              })}
             </div>
 
             <div className="flex-1 overflow-y-auto p-4 space-y-2.5">
               {isLoadingDetail ? (
                 <div className="py-10 text-center">
                   <Loader2 className="w-5 h-5 animate-spin mx-auto text-ios-blue" />
+                </div>
+              ) : detailTab === 'chart' ? (
+                <div className="bg-white dark:bg-ios-card-dark rounded-2xl border border-black/5 dark:border-white/5 p-3">
+                  <StockChart data={selectedChart} timeRange="ALL" showTimeSelector={false} height={170} money timeScale periodLabel="desde el inicio" />
                 </div>
               ) : detailTab === 'positions' ? (
                 selectedViews.length > 0 ? (
@@ -335,7 +374,7 @@ export const RankingView: React.FC = () => {
                         <div className="flex items-center gap-1.5">
                           <span className="font-mono font-bold text-zinc-900 dark:text-zinc-100">{trade.symbol}</span>
                           <span className="text-[10px] font-medium text-zinc-400">
-                            {isOpen ? (trade.type === 'LONG' ? 'Compra' : 'Venta en corto') : 'Cierre'}
+                            {isOpen ? (trade.type === 'LONG' ? 'Compra' : 'Venta en corto') : trade.action === 'DIVIDEND' ? 'Dividendo' : trade.action === 'SPLIT' ? 'División de acciones' : 'Cierre'}
                           </span>
                         </div>
                         <span className="text-[10px] text-zinc-400 block">
@@ -349,6 +388,8 @@ export const RankingView: React.FC = () => {
                             {isUp ? '+' : ''}
                             {formatCurrency(trade.realizedPnL)}
                           </span>
+                        ) : trade.action === 'SPLIT' ? (
+                          <span className="text-zinc-500">x{Number((trade.ratio || 1).toFixed(4))}</span>
                         ) : (
                           <span className="text-zinc-500">{formatCurrency(trade.investedAmount)}</span>
                         )}

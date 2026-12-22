@@ -40,7 +40,6 @@ export const PortfolioView: React.FC<PortfolioViewProps> = ({ onSelectSymbol, on
     netWorthHistory,
     positions,
     pendingOrders,
-    closePosition,
     liveQuotes,
   } = useTrading();
 
@@ -60,7 +59,7 @@ export const PortfolioView: React.FC<PortfolioViewProps> = ({ onSelectSymbol, on
   const longCount = positions.filter((p) => p.type === 'LONG').length;
   const isDayUp = dailyPnL >= 0;
   const anyMarketOpen = positions.some((p) => liveQuotes[p.symbol] && getMarketStatus(liveQuotes[p.symbol]) !== 'CLOSED');
-  const pendingCloseIds = new Set(pendingOrders.filter((o) => o.kind === 'CLOSE').map((o) => o.positionId));
+
 
   return (
     <div className="space-y-4 pb-24 max-w-md mx-auto px-4 pt-2">
@@ -76,7 +75,8 @@ export const PortfolioView: React.FC<PortfolioViewProps> = ({ onSelectSymbol, on
           onTimeRangeChange={(r) => setPeriod(r as PortfolioPeriod)}
           ranges={PERIODS}
           height={150}
-          currency="USD"
+          money
+          timeScale
           periodLabel={period === 'ALL' ? 'desde el inicio' : undefined}
         />
 
@@ -106,7 +106,7 @@ export const PortfolioView: React.FC<PortfolioViewProps> = ({ onSelectSymbol, on
         >
           <Clock className="w-4 h-4 text-ios-orange shrink-0" />
           <span className="flex-1 text-sm font-semibold text-zinc-900 dark:text-zinc-50">
-            {pendingOrders.length === 1 ? '1 orden pendiente' : `${pendingOrders.length} órdenes pendientes`} para la apertura
+            {pendingOrders.length === 1 ? '1 orden pendiente' : `${pendingOrders.length} órdenes pendientes`}
           </span>
           <ChevronRight className="w-4 h-4 text-zinc-400 shrink-0" />
         </button>
@@ -138,8 +138,6 @@ export const PortfolioView: React.FC<PortfolioViewProps> = ({ onSelectSymbol, on
                 key={pos.id}
                 position={pos}
                 quote={liveQuotes[pos.symbol]}
-                hasPendingClose={pendingCloseIds.has(pos.id)}
-                onClose={closePosition}
                 onSelectSymbol={onSelectSymbol}
               />
             ))}

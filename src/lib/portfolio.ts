@@ -49,6 +49,7 @@ export function sanitizePosition(raw: any): Position | null {
     // Posiciones antiguas no guardaban divisa: se trataron siempre como USD
     currency: typeof raw.currency === 'string' ? raw.currency : 'USD',
     entryFx: isNum(raw.entryFx) ? raw.entryFx : 1,
+    ...(isNum(raw.eventsThrough) ? { eventsThrough: raw.eventsThrough } : {}),
   };
 }
 
@@ -108,14 +109,13 @@ const DAY = 24 * HOUR;
 
 export const EQUITY_SNAPSHOT_INTERVAL = 15 * MIN;
 
-export function sanitizeEquityHistory(raw: any, createdAt: number, initialCash: number): EquityPoint[] {
+/** Limpia los puntos guardados: empiezan siempre con el capital inicial en `startedAt` (creación o último reinicio). */
+export function sanitizeEquityHistory(raw: any, startedAt: number, initialCash: number): EquityPoint[] {
   const list: EquityPoint[] = Array.isArray(raw)
-    ? raw.filter((p: any) => p && isNum(p.t) && isNum(p.v)).map((p: any) => ({ t: p.t, v: p.v }))
+    ? raw.filter((p: any) => p && isNum(p.t) && isNum(p.v) && p.t >= startedAt).map((p: any) => ({ t: p.t, v: p.v }))
     : [];
   list.sort((a, b) => a.t - b.t);
-  if (list.length === 0 || list[0].t > createdAt) {
-    list.unshift({ t: createdAt, v: initialCash });
-  }
+  if (list.length === 0 || list[0].t > startedAt) list.unshift({ t: startedAt, v: initialCash });
   return list;
 }
 

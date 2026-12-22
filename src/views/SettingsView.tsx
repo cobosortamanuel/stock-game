@@ -16,6 +16,7 @@ import {
   Sun,
   Trash2,
   X,
+  Zap,
 } from 'lucide-react';
 import { useTrading } from '../context/TradingContext';
 import { formatCurrency } from '../services/marketApi';
@@ -33,6 +34,9 @@ export const SettingsView: React.FC = () => {
   const {
     isDarkMode,
     toggleDarkMode,
+    autoOrdersEnabled,
+    toggleAutoOrders,
+    pendingOrders,
     isInstallable,
     installApp,
     activeGameId,
@@ -137,6 +141,8 @@ export const SettingsView: React.FC = () => {
         setUpdateStatus('¡Tienes la última versión!');
         setTimeout(() => setUpdateStatus(null), 3000);
       }
+    } catch {
+      setUpdateStatus('No se ha podido comprobar. Revisa tu conexión.');
     } finally {
       setIsCheckingUpdate(false);
     }
@@ -318,6 +324,35 @@ export const SettingsView: React.FC = () => {
           >
             {pinMessage.text}
           </div>
+        )}
+      </div>
+
+      {/* Órdenes automáticas */}
+      <div className={cardClass}>
+        <h2 className="text-xs font-bold uppercase tracking-wider text-zinc-400 mb-3">Operativa</h2>
+        <div className="flex items-center justify-between gap-3">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="w-10 h-10 rounded-2xl bg-zinc-100 dark:bg-zinc-800 flex items-center justify-center text-zinc-700 dark:text-zinc-300 shrink-0">
+              <Zap className="w-5 h-5" />
+            </div>
+            <div className="min-w-0">
+              <span className="text-sm font-bold text-zinc-900 dark:text-zinc-50 block">Órdenes automáticas</span>
+              <span className="text-xs text-zinc-400 block leading-snug">Comprar a un precio, limitar pérdidas y recoger ganancias</span>
+            </div>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={autoOrdersEnabled}
+            onClick={toggleAutoOrders}
+            className={`w-14 h-8 rounded-full transition-colors relative p-1 ios-active shrink-0 ${autoOrdersEnabled ? 'bg-ios-blue' : 'bg-zinc-300 dark:bg-zinc-700'}`}
+            aria-label="Órdenes automáticas"
+          >
+            <div className={`w-6 h-6 rounded-full bg-white shadow-md transition-transform duration-200 ${autoOrdersEnabled ? 'translate-x-6' : 'translate-x-0'}`} />
+          </button>
+        </div>
+        {!autoOrdersEnabled && pendingOrders.some((o) => o.trigger) && (
+          <p className="mt-3 text-[11px] text-ios-orange">Las que ya tienes siguen activas. Puedes cancelarlas en Mercados, en el botón del reloj.</p>
         )}
       </div>
 
